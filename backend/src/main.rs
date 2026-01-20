@@ -1,0 +1,1049 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::routing::get;
+use axum::Router;
+use clap::Parser;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
+use tower_http::cors::{Any, CorsLayer};
+use tracing::{error, info, warn};
+
+#[derive(Parser, Debug)]
+#[command(author, version, about)]
+struct Args {
+    #[arg(long, default_value = "config.json")]
+    config: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct Config {
+    binance: BinanceConfig,
+    server: ServerConfig,
+    params: ParamsConfig,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct BinanceConfig {
+    symbol: String,
+    interval: String,
+    backfill_candles: usize,
+    rest_base_url: String,
+    ws_base_url: String,
+    tick_stream: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ServerConfig {
+    host: String,
+    port: u16,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ParamsConfig {
+    indicator: IndicatorConfig,
+    volume_spike: VolumeSpikeConfig,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct IndicatorConfig {
+    stochrsidivergence: StochRsiDivergenceConfig,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct StochRsiDivergenceConfig {
+    rsi_length: usize,
+    stoch_length: usize,
+    smooth_k: usize,
+    smooth_d: usize,
+    pivot_lookback: usize,
+    min_bars_between: usize,
+    max_bars_between: usize,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct VolumeSpikeConfig {
+    sma_length: usize,
+    multiplier: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Candle {
+    open_time: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+#[derive(Debug, Clone)]
+struct MarketState {
+    candles: Vec<Candle>,
+    current: Option<Candle>,
+    stoch_k: Vec<Option<f64>>,
+    stoch_d: Vec<Option<f64>>,
+    last_bullish_time: Option<i64>,
+    last_bearish_time: Option<i64>,
+    last_volume_spike_time: Option<i64>,
+    signals: Vec<UiSignal>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UiCandle {
+    time: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct IndicatorPoint {
+    time: i64,
+    value: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UiTick {
+    time: i64,
+    symbol: String,
+    bid: f64,
+    ask: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UiSignal {
+    kind: String,
+    time: i64,
+    price: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price_line: Option<Vec<LinePoint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    osc_line: Option<Vec<LinePoint>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LinePoint {
+    time: i64,
+    value: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OutgoingMessage {
+    Snapshot {
+        symbol: String,
+        interval: String,
+        candles: Vec<UiCandle>,
+        current: Option<UiCandle>,
+        stoch_k: Vec<IndicatorPoint>,
+        stoch_d: Vec<IndicatorPoint>,
+        signals: Vec<UiSignal>,
+    },
+    Kline {
+        candle: UiCandle,
+        is_final: bool,
+    },
+    Tick {
+        data: UiTick,
+    },
+    Indicators {
+        stoch_k: Vec<IndicatorPoint>,
+        stoch_d: Vec<IndicatorPoint>,
+    },
+    Signal {
+        signal: UiSignal,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientMessage {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BinanceKlineEvent {
+    #[serde(rename = "k")]
+    kline: BinanceKline,
+}
+
+#[derive(Debug, Deserialize)]
+struct BinanceKline {
+    #[serde(rename = "t")]
+    open_time: i64,
+    #[serde(rename = "o")]
+    open: String,
+    #[serde(rename = "h")]
+    high: String,
+    #[serde(rename = "l")]
+    low: String,
+    #[serde(rename = "c")]
+    close: String,
+    #[serde(rename = "v")]
+    volume: String,
+    #[serde(rename = "x")]
+    is_final: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BinanceBookTicker {
+    #[serde(rename = "E")]
+    event_time: i64,
+    #[serde(rename = "s")]
+    symbol: String,
+    #[serde(rename = "b")]
+    best_bid: String,
+    #[serde(rename = "a")]
+    best_ask: String,
+}
+
+#[derive(Debug)]
+enum Event {
+    Kline(BinanceKlineEvent),
+    BookTicker(BinanceBookTicker),
+}
+
+#[derive(Clone)]
+struct AppState {
+    state: Arc<RwLock<MarketState>>,
+    broadcaster: broadcast::Sender<String>,
+    indicator_config: Arc<StochRsiDivergenceConfig>,
+    symbol: Arc<String>,
+    interval: Arc<String>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let args = Args::parse();
+    let config_path = resolve_config_path(&args.config)?;
+    let config = load_config(&config_path)?;
+    let symbol = normalize_symbol(&config.binance.symbol);
+    info!("Using config: {}", config_path.display());
+
+    let mut backfill = fetch_backfill(&config.binance, &symbol).await?;
+    let current = backfill.pop();
+    let mut state = MarketState {
+        candles: backfill,
+        current,
+        stoch_k: Vec::new(),
+        stoch_d: Vec::new(),
+        last_bullish_time: None,
+        last_bearish_time: None,
+        last_volume_spike_time: None,
+        signals: Vec::new(),
+    };
+    update_indicators(&mut state, &config.params.indicator.stochrsidivergence);
+
+    let (broadcaster, _) = broadcast::channel(100);
+    let app_state = AppState {
+        state: Arc::new(RwLock::new(state)),
+        broadcaster: broadcaster.clone(),
+        indicator_config: Arc::new(config.params.indicator.stochrsidivergence.clone()),
+        symbol: Arc::new(config.binance.symbol.clone()),
+        interval: Arc::new(config.binance.interval.clone()),
+    };
+
+    let server_config = config.server.clone();
+    let server_state = app_state.clone();
+    tokio::spawn(async move {
+        if let Err(err) = run_ws_server(server_config, server_state).await {
+            error!("WS server error: {err:?}");
+        }
+    });
+
+    let (event_tx, mut event_rx) = mpsc::channel::<Event>(200);
+    let kline_url = format!(
+        "{}/ws/{}@kline_{}",
+        config.binance.ws_base_url,
+        symbol.to_lowercase(),
+        config.binance.interval
+    );
+    let book_ticker_url = format!(
+        "{}/ws/{}@{}",
+        config.binance.ws_base_url,
+        symbol.to_lowercase(),
+        config.binance.tick_stream
+    );
+
+    let kline_tx = event_tx.clone();
+    tokio::spawn(async move { stream_kline(kline_url, kline_tx).await });
+
+    let ticker_tx = event_tx.clone();
+    tokio::spawn(async move { stream_book_ticker(book_ticker_url, ticker_tx).await });
+
+    while let Some(event) = event_rx.recv().await {
+        handle_event(event, &config, &app_state).await;
+    }
+
+    Ok(())
+}
+
+fn resolve_config_path(config_arg: &str) -> anyhow::Result<PathBuf> {
+    let path = PathBuf::from(config_arg);
+    if path.exists() {
+        return Ok(path);
+    }
+    let parent = Path::new("..").join(config_arg);
+    if parent.exists() {
+        return Ok(parent);
+    }
+    Ok(path)
+}
+
+fn load_config(path: &Path) -> anyhow::Result<Config> {
+    let contents = std::fs::read_to_string(path)?;
+    let config = serde_json::from_str::<Config>(&contents)?;
+    Ok(config)
+}
+
+fn normalize_symbol(symbol: &str) -> String {
+    symbol
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_uppercase()
+}
+
+async fn run_ws_server(config: ServerConfig, state: AppState) -> anyhow::Result<()> {
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+    let app = Router::new()
+        .route("/ws", get(ws_handler))
+        .with_state(state)
+        .layer(cors);
+
+    info!("UI websocket listening on ws://{}/ws", addr);
+    let listener = TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl axum::response::IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState) {
+    if let Ok(snapshot) = build_snapshot(&state).await {
+        if send_json(&mut socket, &snapshot).await.is_err() {
+            return;
+        }
+    }
+
+    let mut rx = state.broadcaster.subscribe();
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Ok(text) => {
+                        if socket.send(AxumMessage::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(count)) => {
+                        warn!("UI client lagged; dropped {count} messages");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(AxumMessage::Close(_))) | None => break,
+                    Some(Ok(AxumMessage::Text(text))) => {
+                        if let Ok(message) = serde_json::from_str::<ClientMessage>(&text) {
+                            if message.kind == "snapshot_request" {
+                                if let Ok(snapshot) = build_snapshot(&state).await {
+                                    if send_json(&mut socket, &snapshot).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) => {
+                        warn!("Websocket error: {err:?}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn build_snapshot(state: &AppState) -> anyhow::Result<OutgoingMessage> {
+    let locked = state.state.read().await;
+    let mut snapshot_candles = locked.candles.clone();
+    if let Some(current) = &locked.current {
+        snapshot_candles.push(current.clone());
+    }
+    let (stoch_k_series, stoch_d_series) =
+        compute_stoch_series(&snapshot_candles, &state.indicator_config);
+    let candles = snapshot_candles.iter().map(to_ui_candle).collect();
+    let current = locked.current.as_ref().map(to_ui_candle);
+    let stoch_k = build_indicator_points(&snapshot_candles, &stoch_k_series);
+    let stoch_d = build_indicator_points(&snapshot_candles, &stoch_d_series);
+    Ok(OutgoingMessage::Snapshot {
+        symbol: state.symbol.as_ref().to_string(),
+        interval: state.interval.as_ref().to_string(),
+        candles,
+        current,
+        stoch_k,
+        stoch_d,
+        signals: locked.signals.clone(),
+    })
+}
+
+fn to_ui_candle(candle: &Candle) -> UiCandle {
+    UiCandle {
+        time: candle.open_time / 1000,
+        open: candle.open,
+        high: candle.high,
+        low: candle.low,
+        close: candle.close,
+        volume: candle.volume,
+    }
+}
+
+fn build_indicator_points(
+    candles: &[Candle],
+    series: &[Option<f64>],
+) -> Vec<IndicatorPoint> {
+    candles
+        .iter()
+        .zip(series.iter())
+        .filter_map(|(candle, value)| {
+            value.map(|value| IndicatorPoint {
+                time: candle.open_time / 1000,
+                value,
+            })
+        })
+        .collect()
+}
+
+async fn send_json(socket: &mut WebSocket, msg: &OutgoingMessage) -> anyhow::Result<()> {
+    let json = serde_json::to_string(msg)?;
+    socket.send(AxumMessage::Text(json)).await?;
+    Ok(())
+}
+
+async fn fetch_backfill(
+    config: &BinanceConfig,
+    symbol: &str,
+) -> anyhow::Result<Vec<Candle>> {
+    let url = format!(
+        "{}/fapi/v1/klines?symbol={}&interval={}&limit={}",
+        config.rest_base_url, symbol, config.interval, config.backfill_candles
+    );
+    let response = reqwest::get(&url).await?.error_for_status()?;
+    let data: Vec<Vec<serde_json::Value>> = response.json().await?;
+    let mut candles = Vec::with_capacity(data.len());
+    for entry in data {
+        if entry.len() < 7 {
+            continue;
+        }
+        let open_time = entry[0].as_i64().unwrap_or_default();
+        let open = parse_f64(&entry[1]).unwrap_or_default();
+        let high = parse_f64(&entry[2]).unwrap_or_default();
+        let low = parse_f64(&entry[3]).unwrap_or_default();
+        let close = parse_f64(&entry[4]).unwrap_or_default();
+        let volume = parse_f64(&entry[5]).unwrap_or_default();
+        candles.push(Candle {
+            open_time,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        });
+    }
+    info!("Fetched {} candles", candles.len());
+    Ok(candles)
+}
+
+fn parse_f64(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::String(s) => s.parse().ok(),
+        serde_json::Value::Number(n) => n.as_f64(),
+        _ => None,
+    }
+}
+
+async fn stream_kline(url: String, sender: mpsc::Sender<Event>) {
+    stream_binance(url, sender, StreamKind::Kline).await
+}
+
+async fn stream_book_ticker(url: String, sender: mpsc::Sender<Event>) {
+    stream_binance(url, sender, StreamKind::BookTicker).await
+}
+
+enum StreamKind {
+    Kline,
+    BookTicker,
+}
+
+async fn stream_binance(url: String, sender: mpsc::Sender<Event>, kind: StreamKind) {
+    loop {
+        info!("Connecting to {url}");
+        match connect_async(&url).await {
+            Ok((ws, _)) => {
+                let (_, mut read) = ws.split();
+                while let Some(message) = read.next().await {
+                    match message {
+                        Ok(TungsteniteMessage::Text(text)) => {
+                            let event = match kind {
+                                StreamKind::Kline => {
+                                    serde_json::from_str::<BinanceKlineEvent>(&text)
+                                        .map(Event::Kline)
+                                        .map_err(|err| {
+                                            warn!("Failed to parse kline: {err:?}");
+                                            err
+                                        })
+                                }
+                                StreamKind::BookTicker => {
+                                    serde_json::from_str::<BinanceBookTicker>(&text)
+                                        .map(Event::BookTicker)
+                                        .map_err(|err| {
+                                            warn!("Failed to parse bookTicker: {err:?}");
+                                            err
+                                        })
+                                }
+                            };
+                            if let Ok(event) = event {
+                                if sender.send(event).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(TungsteniteMessage::Ping(_))
+                        | Ok(TungsteniteMessage::Pong(_)) => {}
+                        Ok(TungsteniteMessage::Close(_)) => break,
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!("Websocket read error: {err:?}");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("Failed to connect: {err:?}");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn handle_event(event: Event, config: &Config, state: &AppState) {
+    match event {
+        Event::Kline(kline_event) => {
+            let kline = kline_event.kline;
+            let candle = Candle {
+                open_time: kline.open_time,
+                open: kline.open.parse().unwrap_or_default(),
+                high: kline.high.parse().unwrap_or_default(),
+                low: kline.low.parse().unwrap_or_default(),
+                close: kline.close.parse().unwrap_or_default(),
+                volume: kline.volume.parse().unwrap_or_default(),
+            };
+            if kline.is_final {
+                let (indicators_msg, signals) = {
+                    let mut locked = state.state.write().await;
+                    locked.current = None;
+                    match locked.candles.last_mut() {
+                        Some(last) if last.open_time == candle.open_time => {
+                            *last = candle.clone();
+                        }
+                        _ => locked.candles.push(candle.clone()),
+                    }
+                    trim_candles(&mut locked.candles, config.binance.backfill_candles);
+                    update_indicators(
+                        &mut locked,
+                        &config.params.indicator.stochrsidivergence,
+                    );
+                    let signals = detect_signals(
+                        &mut locked,
+                        &config.params,
+                    );
+                    let stoch_k = build_indicator_points(&locked.candles, &locked.stoch_k);
+                    let stoch_d = build_indicator_points(&locked.candles, &locked.stoch_d);
+                    (
+                        OutgoingMessage::Indicators { stoch_k, stoch_d },
+                        signals,
+                    )
+                };
+
+                broadcast_json(&state.broadcaster, OutgoingMessage::Kline {
+                    candle: to_ui_candle(&candle),
+                    is_final: true,
+                });
+                broadcast_json(&state.broadcaster, indicators_msg);
+                for signal in signals {
+                    broadcast_json(
+                        &state.broadcaster,
+                        OutgoingMessage::Signal { signal },
+                    );
+                }
+            } else {
+                {
+                    let mut locked = state.state.write().await;
+                    locked.current = Some(candle.clone());
+                }
+                broadcast_json(
+                    &state.broadcaster,
+                    OutgoingMessage::Kline {
+                        candle: to_ui_candle(&candle),
+                        is_final: false,
+                    },
+                );
+            }
+        }
+        Event::BookTicker(ticker) => {
+            let tick = UiTick {
+                time: ticker.event_time / 1000,
+                symbol: ticker.symbol,
+                bid: ticker.best_bid.parse().unwrap_or_default(),
+                ask: ticker.best_ask.parse().unwrap_or_default(),
+            };
+            broadcast_json(&state.broadcaster, OutgoingMessage::Tick { data: tick });
+        }
+    }
+}
+
+fn trim_candles(candles: &mut Vec<Candle>, max_len: usize) {
+    if candles.len() > max_len {
+        let drop_count = candles.len() - max_len;
+        candles.drain(0..drop_count);
+    }
+}
+
+fn broadcast_json(sender: &broadcast::Sender<String>, msg: OutgoingMessage) {
+    if let Ok(text) = serde_json::to_string(&msg) {
+        let _ = sender.send(text);
+    }
+}
+
+fn update_indicators(state: &mut MarketState, config: &StochRsiDivergenceConfig) {
+    let (k, d) = compute_stoch_series(&state.candles, config);
+    state.stoch_k = k;
+    state.stoch_d = d;
+}
+
+fn compute_stoch_series(
+    candles: &[Candle],
+    config: &StochRsiDivergenceConfig,
+) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
+    let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+    let rsi = compute_rsi(&closes, config.rsi_length);
+    let stoch_rsi = compute_stoch_rsi(&rsi, config.stoch_length);
+    let k = sma(&stoch_rsi, config.smooth_k);
+    let d = sma(&k, config.smooth_d);
+    let k = k.into_iter().map(|v| v.map(|v| v * 100.0)).collect();
+    let d = d.into_iter().map(|v| v.map(|v| v * 100.0)).collect();
+    (k, d)
+}
+
+fn compute_rsi(closes: &[f64], length: usize) -> Vec<Option<f64>> {
+    let mut rsi = vec![None; closes.len()];
+    if closes.len() <= length || length == 0 {
+        return rsi;
+    }
+    let mut gains = 0.0;
+    let mut losses = 0.0;
+    for i in 1..=length {
+        let diff = closes[i] - closes[i - 1];
+        if diff >= 0.0 {
+            gains += diff;
+        } else {
+            losses -= diff;
+        }
+    }
+    let mut avg_gain = gains / length as f64;
+    let mut avg_loss = losses / length as f64;
+    rsi[length] = Some(rsi_value(avg_gain, avg_loss));
+    for i in (length + 1)..closes.len() {
+        let diff = closes[i] - closes[i - 1];
+        let gain = diff.max(0.0);
+        let loss = (-diff).max(0.0);
+        avg_gain = (avg_gain * (length as f64 - 1.0) + gain) / length as f64;
+        avg_loss = (avg_loss * (length as f64 - 1.0) + loss) / length as f64;
+        rsi[i] = Some(rsi_value(avg_gain, avg_loss));
+    }
+    rsi
+}
+
+fn rsi_value(avg_gain: f64, avg_loss: f64) -> f64 {
+    if avg_loss == 0.0 {
+        return 100.0;
+    }
+    if avg_gain == 0.0 {
+        return 0.0;
+    }
+    let rs = avg_gain / avg_loss;
+    100.0 - (100.0 / (1.0 + rs))
+}
+
+fn compute_stoch_rsi(rsi: &[Option<f64>], length: usize) -> Vec<Option<f64>> {
+    let mut out = vec![None; rsi.len()];
+    if length == 0 {
+        return out;
+    }
+    for i in 0..rsi.len() {
+        if i + 1 < length {
+            continue;
+        }
+        let start = i + 1 - length;
+        let window = &rsi[start..=i];
+        if window.iter().any(|v| v.is_none()) {
+            continue;
+        }
+        let mut min = f64::MAX;
+        let mut max = f64::MIN;
+        for value in window.iter().flatten() {
+            min = min.min(*value);
+            max = max.max(*value);
+        }
+        if let Some(current) = rsi[i] {
+            if (max - min).abs() < f64::EPSILON {
+                out[i] = Some(0.0);
+            } else {
+                out[i] = Some((current - min) / (max - min));
+            }
+        }
+    }
+    out
+}
+
+fn sma(series: &[Option<f64>], length: usize) -> Vec<Option<f64>> {
+    let mut out = vec![None; series.len()];
+    if length == 0 {
+        return out;
+    }
+    for i in 0..series.len() {
+        if i + 1 < length {
+            continue;
+        }
+        let start = i + 1 - length;
+        let window = &series[start..=i];
+        if window.iter().any(|v| v.is_none()) {
+            continue;
+        }
+        let sum: f64 = window.iter().flatten().sum();
+        out[i] = Some(sum / length as f64);
+    }
+    out
+}
+
+fn detect_signals(state: &mut MarketState, params: &ParamsConfig) -> Vec<UiSignal> {
+    let mut signals = Vec::new();
+    if state.candles.is_empty() {
+        return signals;
+    }
+
+    if let Some(signal) = detect_divergence(
+        &state.candles,
+        &state.stoch_k,
+        &params.indicator.stochrsidivergence,
+        DivergenceKind::Bullish,
+    ) {
+        if state.last_bullish_time != Some(signal.time) {
+            state.last_bullish_time = Some(signal.time);
+            state.signals.push(signal.clone());
+            signals.push(signal);
+        }
+    }
+
+    if let Some(signal) = detect_divergence(
+        &state.candles,
+        &state.stoch_k,
+        &params.indicator.stochrsidivergence,
+        DivergenceKind::Bearish,
+    ) {
+        if state.last_bearish_time != Some(signal.time) {
+            state.last_bearish_time = Some(signal.time);
+            state.signals.push(signal.clone());
+            signals.push(signal);
+        }
+    }
+
+    if let Some(signal) = detect_volume_spike(&state.candles, &params.volume_spike) {
+        if state.last_volume_spike_time != Some(signal.time) {
+            state.last_volume_spike_time = Some(signal.time);
+            state.signals.push(signal.clone());
+            signals.push(signal);
+        }
+    }
+
+    if state.signals.len() > 200 {
+        let drop_count = state.signals.len() - 200;
+        state.signals.drain(0..drop_count);
+    }
+
+    signals
+}
+
+enum DivergenceKind {
+    Bullish,
+    Bearish,
+}
+
+#[derive(Clone, Copy)]
+struct Pivot {
+    index: usize,
+    value: f64,
+}
+
+fn detect_divergence(
+    candles: &[Candle],
+    stoch_k: &[Option<f64>],
+    config: &StochRsiDivergenceConfig,
+    kind: DivergenceKind,
+) -> Option<UiSignal> {
+    if config.pivot_lookback == 0 || candles.len() <= config.pivot_lookback * 2 {
+        return None;
+    }
+    let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+    let price_pivots = match kind {
+        DivergenceKind::Bullish => find_pivot_lows(&closes, config.pivot_lookback),
+        DivergenceKind::Bearish => find_pivot_highs(&closes, config.pivot_lookback),
+    };
+    let (p1, p2) = last_pivot_pair(
+        &price_pivots,
+        config.min_bars_between,
+        config.max_bars_between,
+    )?;
+
+    let osc_pivots = match kind {
+        DivergenceKind::Bullish => find_pivot_lows_series(stoch_k, config.pivot_lookback),
+        DivergenceKind::Bearish => find_pivot_highs_series(stoch_k, config.pivot_lookback),
+    };
+    let max_offset = config.pivot_lookback * 2;
+    let osc1 = find_nearest_pivot(&osc_pivots, p1.index, max_offset)?;
+    let osc2 = find_nearest_pivot(&osc_pivots, p2.index, max_offset)?;
+    let candle2 = candles.get(p2.index)?;
+
+    let (matches_price, matches_osc) = match kind {
+        DivergenceKind::Bullish => (p2.value < p1.value, osc2.value > osc1.value),
+        DivergenceKind::Bearish => (p2.value > p1.value, osc2.value < osc1.value),
+    };
+
+    if matches_price && matches_osc {
+        let kind_str = match kind {
+            DivergenceKind::Bullish => "bullish_divergence",
+            DivergenceKind::Bearish => "bearish_divergence",
+        };
+        return Some(UiSignal {
+            kind: kind_str.to_string(),
+            time: candle2.open_time / 1000,
+            price: candle2.close,
+            price_line: Some(vec![
+                LinePoint {
+                    time: candles[p1.index].open_time / 1000,
+                    value: p1.value,
+                },
+                LinePoint {
+                    time: candles[p2.index].open_time / 1000,
+                    value: p2.value,
+                },
+            ]),
+            osc_line: Some(vec![
+                LinePoint {
+                    time: candles[osc1.index].open_time / 1000,
+                    value: osc1.value,
+                },
+                LinePoint {
+                    time: candles[osc2.index].open_time / 1000,
+                    value: osc2.value,
+                },
+            ]),
+        });
+    }
+    None
+}
+
+fn find_pivot_lows(prices: &[f64], lookback: usize) -> Vec<Pivot> {
+    let mut pivots = Vec::new();
+    if lookback == 0 || prices.len() <= lookback * 2 {
+        return pivots;
+    }
+    for i in lookback..(prices.len() - lookback) {
+        let price = prices[i];
+        let mut is_low = true;
+        for j in (i - lookback)..=(i + lookback) {
+            if prices[j] < price {
+                is_low = false;
+                break;
+            }
+        }
+        if is_low {
+            pivots.push(Pivot { index: i, value: price });
+        }
+    }
+    pivots
+}
+
+fn find_pivot_highs(prices: &[f64], lookback: usize) -> Vec<Pivot> {
+    let mut pivots = Vec::new();
+    if lookback == 0 || prices.len() <= lookback * 2 {
+        return pivots;
+    }
+    for i in lookback..(prices.len() - lookback) {
+        let price = prices[i];
+        let mut is_high = true;
+        for j in (i - lookback)..=(i + lookback) {
+            if prices[j] > price {
+                is_high = false;
+                break;
+            }
+        }
+        if is_high {
+            pivots.push(Pivot { index: i, value: price });
+        }
+    }
+    pivots
+}
+
+fn find_pivot_lows_series(series: &[Option<f64>], lookback: usize) -> Vec<Pivot> {
+    let mut pivots = Vec::new();
+    if lookback == 0 || series.len() <= lookback * 2 {
+        return pivots;
+    }
+    for i in lookback..(series.len() - lookback) {
+        let value = match series[i] {
+            Some(value) => value,
+            None => continue,
+        };
+        let mut is_low = true;
+        for j in (i - lookback)..=(i + lookback) {
+            match series[j] {
+                Some(other) if other < value => {
+                    is_low = false;
+                    break;
+                }
+                None => {
+                    is_low = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if is_low {
+            pivots.push(Pivot { index: i, value });
+        }
+    }
+    pivots
+}
+
+fn find_pivot_highs_series(series: &[Option<f64>], lookback: usize) -> Vec<Pivot> {
+    let mut pivots = Vec::new();
+    if lookback == 0 || series.len() <= lookback * 2 {
+        return pivots;
+    }
+    for i in lookback..(series.len() - lookback) {
+        let value = match series[i] {
+            Some(value) => value,
+            None => continue,
+        };
+        let mut is_high = true;
+        for j in (i - lookback)..=(i + lookback) {
+            match series[j] {
+                Some(other) if other > value => {
+                    is_high = false;
+                    break;
+                }
+                None => {
+                    is_high = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if is_high {
+            pivots.push(Pivot { index: i, value });
+        }
+    }
+    pivots
+}
+
+fn find_nearest_pivot(pivots: &[Pivot], index: usize, max_offset: usize) -> Option<Pivot> {
+    let mut best: Option<Pivot> = None;
+    let mut best_dist = usize::MAX;
+    for pivot in pivots {
+        let dist = if pivot.index > index {
+            pivot.index - index
+        } else {
+            index - pivot.index
+        };
+        if dist <= max_offset && dist < best_dist {
+            best = Some(*pivot);
+            best_dist = dist;
+        }
+    }
+    best
+}
+
+fn last_pivot_pair(
+    pivots: &[Pivot],
+    min_bars: usize,
+    max_bars: usize,
+) -> Option<(Pivot, Pivot)> {
+    if pivots.len() < 2 {
+        return None;
+    }
+    for i in (1..pivots.len()).rev() {
+        let p2 = pivots[i];
+        for j in (0..i).rev() {
+            let p1 = pivots[j];
+            let bars = p2.index.saturating_sub(p1.index);
+            if bars < min_bars {
+                continue;
+            }
+            if bars > max_bars {
+                break;
+            }
+            return Some((p1, p2));
+        }
+    }
+    None
+}
+
+fn detect_volume_spike(candles: &[Candle], config: &VolumeSpikeConfig) -> Option<UiSignal> {
+    if candles.len() < config.sma_length || config.sma_length == 0 {
+        return None;
+    }
+    let start = candles.len() - config.sma_length;
+    let window = &candles[start..];
+    let sum: f64 = window.iter().map(|c| c.volume).sum();
+    let avg = sum / config.sma_length as f64;
+    let last = candles.last()?;
+    if last.volume > avg * config.multiplier {
+        return Some(UiSignal {
+            kind: "volume_spike".to_string(),
+            time: last.open_time / 1000,
+            price: last.close,
+            price_line: None,
+            osc_line: None,
+        });
+    }
+    None
+}

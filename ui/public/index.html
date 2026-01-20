@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Opportunity Finder</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="style.css" />
+    <script
+      src="https://unpkg.com/lightweight-charts@4.1.0/dist/lightweight-charts.standalone.production.js"
+      defer
+    ></script>
+    <script src="main.js" defer></script>
+  </head>
+  <body>
+    <div class="background">
+      <div class="orb orb-a"></div>
+      <div class="orb orb-b"></div>
+      <div class="grid"></div>
+    </div>
+
+    <main class="layout">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Opportunity Finder</p>
+          <h1>Stoch RSI Divergence + Volume Spike</h1>
+          <p class="subtitle">
+            Live futures feed with 15m structure and signal markers.
+          </p>
+        </div>
+        <div class="status-card">
+          <div>
+            <span class="label">Symbol</span>
+            <span class="value" id="symbol-label">BTC/USDT</span>
+          </div>
+          <div>
+            <span class="label">Interval</span>
+            <span class="value" id="interval-label">15m</span>
+          </div>
+          <div>
+            <span class="label">Status</span>
+            <span class="chip" id="status-chip">Disconnected</span>
+          </div>
+          <button class="toggle" id="realtime-toggle" type="button">
+            Realtime: On
+          </button>
+        </div>
+      </header>
+
+      <section class="content">
+        <div class="chart-panel">
+          <div class="panel-header">
+            <h2>Price</h2>
+            <p class="panel-hint">Markers = divergence and volume spikes</p>
+          </div>
+          <div id="chart" class="chart"></div>
+          <div class="panel-header compact">
+            <h2>Volume</h2>
+            <p class="panel-hint">Histogram</p>
+          </div>
+          <div id="volume-chart" class="chart volume"></div>
+          <div class="panel-header compact">
+            <h2>Stoch RSI (5,3,3)</h2>
+            <p class="panel-hint" id="stoch-meta">K and D lines</p>
+          </div>
+          <div id="stoch-chart" class="chart stoch"></div>
+        </div>
+
+        <aside class="signal-panel">
+          <div class="panel-header">
+            <h2>Signal Log</h2>
+            <p class="panel-hint">Latest detections</p>
+          </div>
+          <div class="signal-list" id="signal-list"></div>
+        </aside>
+      </section>
+    </main>
+  </body>
+</html>

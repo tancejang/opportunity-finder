@@ -1,0 +1,31 @@
+{
+  "binance": {
+    "symbol": "BTC/USDT",
+    "interval": "1m",
+    "backfill_candles": 300,
+    "rest_base_url": "https://fapi.binance.com",
+    "ws_base_url": "wss://fstream.binance.com",
+    "tick_stream": "bookTicker"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  },
+  "params": {
+    "indicator": {
+      "stochrsidivergence": {
+        "rsi_length": 5,
+        "stoch_length": 5,
+        "smooth_k": 3,
+        "smooth_d": 3,
+        "pivot_lookback": 5,
+        "min_bars_between": 14,
+        "max_bars_between": 20
+      }
+    },
+    "volume_spike": {
+      "sma_length": 20,
+      "multiplier": 2.0
+    }
+  }
+}

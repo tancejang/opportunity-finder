@@ -1,0 +1,411 @@
+const chartEl = document.getElementById('chart');
+const volumeEl = document.getElementById('volume-chart');
+const stochEl = document.getElementById('stoch-chart');
+const statusChip = document.getElementById('status-chip');
+const signalList = document.getElementById('signal-list');
+const stochMeta = document.getElementById('stoch-meta');
+const symbolLabel = document.getElementById('symbol-label');
+const intervalLabel = document.getElementById('interval-label');
+const realtimeToggle = document.getElementById('realtime-toggle');
+
+const wsParam = new URLSearchParams(window.location.search).get('ws');
+const wsUrl = wsParam || 'ws://127.0.0.1:8080/ws';
+
+const chart = LightweightCharts.createChart(chartEl, {
+  layout: {
+    background: { type: 'solid', color: 'transparent' },
+    textColor: '#e8ecff',
+    fontFamily: 'IBM Plex Mono, monospace',
+  },
+  grid: {
+    vertLines: { color: 'rgba(255, 255, 255, 0.05)' },
+    horzLines: { color: 'rgba(255, 255, 255, 0.05)' },
+  },
+  rightPriceScale: {
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  timeScale: {
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+});
+
+const candleSeries = chart.addCandlestickSeries({
+  upColor: '#5dd6ff',
+  downColor: '#ff6b6b',
+  borderVisible: false,
+  wickUpColor: '#5dd6ff',
+  wickDownColor: '#ff6b6b',
+});
+
+let volumeChart = null;
+let volumeSeries = null;
+
+if (volumeEl) {
+  volumeChart = LightweightCharts.createChart(volumeEl, {
+    layout: {
+      background: { type: 'solid', color: 'transparent' },
+      textColor: '#d8dcff',
+      fontFamily: 'IBM Plex Mono, monospace',
+    },
+    grid: {
+      vertLines: { color: 'rgba(255, 255, 255, 0.05)' },
+      horzLines: { color: 'rgba(255, 255, 255, 0.05)' },
+    },
+    rightPriceScale: {
+      borderColor: 'rgba(255, 255, 255, 0.08)',
+    },
+    timeScale: {
+      borderColor: 'rgba(255, 255, 255, 0.08)',
+    },
+  });
+
+  volumeSeries = volumeChart.addHistogramSeries({
+    priceFormat: { type: 'volume' },
+    lastValueVisible: false,
+    priceLineVisible: false,
+  });
+} else {
+  console.warn('Volume chart container missing, using overlay histogram.');
+  volumeSeries = chart.addHistogramSeries({
+    priceFormat: { type: 'volume' },
+    priceScaleId: '',
+    lastValueVisible: false,
+    priceLineVisible: false,
+  });
+  volumeSeries.priceScale().applyOptions({
+    scaleMargins: { top: 0.8, bottom: 0 },
+  });
+}
+
+const stochChart = LightweightCharts.createChart(stochEl, {
+  layout: {
+    background: { type: 'solid', color: 'transparent' },
+    textColor: '#d8dcff',
+    fontFamily: 'IBM Plex Mono, monospace',
+  },
+  grid: {
+    vertLines: { color: 'rgba(255, 255, 255, 0.05)' },
+    horzLines: { color: 'rgba(255, 255, 255, 0.05)' },
+  },
+  rightPriceScale: {
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  timeScale: {
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+});
+
+const kSeries = stochChart.addLineSeries({
+  color: '#5dd6ff',
+  lineWidth: 2,
+});
+const dSeries = stochChart.addLineSeries({
+  color: '#ffb347',
+  lineWidth: 2,
+});
+
+let markers = [];
+let syncing = false;
+let lockToRealtime = true;
+const charts = [chart, stochChart];
+if (volumeChart) {
+  charts.push(volumeChart);
+}
+const divergenceLines = {
+  price: [],
+  stoch: [],
+};
+const maxDivergenceLines = 20;
+
+function syncRange(sourceChart, range) {
+  if (syncing || !range) return;
+  syncing = true;
+  charts.forEach((target) => {
+    if (target !== sourceChart) {
+      target.timeScale().setVisibleRange(range);
+    }
+  });
+  syncing = false;
+}
+
+charts.forEach((target) => {
+  target.timeScale().subscribeVisibleTimeRangeChange((range) => {
+    syncRange(target, range);
+  });
+});
+
+function setStatus(connected) {
+  if (connected) {
+    statusChip.textContent = 'Connected';
+    statusChip.classList.add('connected');
+  } else {
+    statusChip.textContent = 'Disconnected';
+    statusChip.classList.remove('connected');
+  }
+}
+
+function candleToVolume(candle) {
+  return {
+    time: candle.time,
+    value: candle.volume,
+    color: candle.close >= candle.open ? 'rgba(93, 214, 255, 0.8)' : 'rgba(255, 107, 107, 0.8)',
+  };
+}
+
+function applySnapshot(message) {
+  resetSignals();
+  if (symbolLabel && message.symbol) {
+    symbolLabel.textContent = message.symbol;
+  }
+  if (intervalLabel && message.interval) {
+    intervalLabel.textContent = message.interval;
+  }
+  candleSeries.setData(message.candles);
+  volumeSeries.setData(message.candles.map(candleToVolume));
+  if (message.current) {
+    candleSeries.update(message.current);
+    volumeSeries.update(candleToVolume(message.current));
+  }
+  kSeries.setData(message.stoch_k);
+  dSeries.setData(message.stoch_d);
+  updateStochMeta(message.stoch_k, message.stoch_d);
+  chart.timeScale().fitContent();
+  if (volumeChart) {
+    volumeChart.timeScale().fitContent();
+  }
+  stochChart.timeScale().fitContent();
+  if (message.signals && message.signals.length) {
+    const historical = [...message.signals].reverse();
+    historical.forEach((signal) => addSignal(signal, true));
+  }
+}
+
+function applyIndicators(message) {
+  kSeries.setData(message.stoch_k);
+  dSeries.setData(message.stoch_d);
+  updateStochMeta(message.stoch_k, message.stoch_d);
+  scrollToLatest();
+}
+
+function applyKline(message) {
+  candleSeries.update(message.candle);
+  volumeSeries.update(candleToVolume(message.candle));
+  scrollToLatest();
+}
+
+function addSignal(signal) {
+  const marker = signalMarker(signal);
+  if (marker) {
+    markers.push(marker);
+    if (markers.length > 200) {
+      markers = markers.slice(markers.length - 200);
+    }
+    candleSeries.setMarkers(markers);
+  }
+  prependSignalCard(signal);
+  if (signal.price_line && signal.osc_line) {
+    drawDivergenceLines(signal);
+  }
+}
+
+function signalMarker(signal) {
+  switch (signal.kind) {
+    case 'bullish_divergence':
+      return {
+        time: signal.time,
+        position: 'belowBar',
+        color: '#5dd6ff',
+        shape: 'arrowUp',
+        text: 'Bull div',
+      };
+    case 'bearish_divergence':
+      return {
+        time: signal.time,
+        position: 'aboveBar',
+        color: '#ff6b6b',
+        shape: 'arrowDown',
+        text: 'Bear div',
+      };
+    case 'volume_spike':
+      return {
+        time: signal.time,
+        position: 'aboveBar',
+        color: '#ffb347',
+        shape: 'circle',
+        text: 'Vol spike',
+      };
+    default:
+      return null;
+  }
+}
+
+function drawDivergenceLines(signal) {
+  const isBull = signal.kind === 'bullish_divergence';
+  const color = isBull ? '#5dd6ff' : '#ff6b6b';
+  const priceLine = chart.addLineSeries({
+    color,
+    lineWidth: 2,
+    lineStyle: 2,
+    lastValueVisible: false,
+    priceLineVisible: false,
+  });
+  priceLine.setData(signal.price_line);
+  divergenceLines.price.push(priceLine);
+  if (divergenceLines.price.length > maxDivergenceLines) {
+    const old = divergenceLines.price.shift();
+    chart.removeSeries(old);
+  }
+
+  const oscLine = stochChart.addLineSeries({
+    color,
+    lineWidth: 2,
+    lineStyle: 2,
+    lastValueVisible: false,
+    priceLineVisible: false,
+  });
+  oscLine.setData(signal.osc_line);
+  divergenceLines.stoch.push(oscLine);
+  if (divergenceLines.stoch.length > maxDivergenceLines) {
+    const old = divergenceLines.stoch.shift();
+    stochChart.removeSeries(old);
+  }
+}
+
+function resetSignals() {
+  markers = [];
+  candleSeries.setMarkers([]);
+  divergenceLines.price.forEach((series) => chart.removeSeries(series));
+  divergenceLines.stoch.forEach((series) => stochChart.removeSeries(series));
+  divergenceLines.price = [];
+  divergenceLines.stoch = [];
+  if (signalList) {
+    signalList.innerHTML = '';
+  }
+}
+
+function prependSignalCard(signal) {
+  const card = document.createElement('div');
+  card.className = 'signal-card';
+
+  const type = document.createElement('div');
+  type.className = 'signal-type';
+  type.textContent = signal.kind.replace(/_/g, ' ');
+
+  const meta = document.createElement('div');
+  meta.className = 'signal-meta';
+  const time = new Date(signal.time * 1000).toLocaleString();
+  meta.innerHTML = `<span>${time}</span><strong>${signal.price.toFixed(2)}</strong>`;
+
+  card.appendChild(type);
+  card.appendChild(meta);
+  signalList.prepend(card);
+
+  const children = signalList.querySelectorAll('.signal-card');
+  if (children.length > 50) {
+    children[children.length - 1].remove();
+  }
+}
+
+function updateStochMeta(kData, dData) {
+  if (!stochMeta) return;
+  if (!kData || !dData || kData.length === 0 || dData.length === 0) {
+    stochMeta.textContent = 'No Stoch RSI data yet';
+    return;
+  }
+  const lastK = kData[kData.length - 1].value;
+  const lastD = dData[dData.length - 1].value;
+  stochMeta.textContent = `K ${lastK.toFixed(2)} | D ${lastD.toFixed(2)} - ${kData.length} pts`;
+}
+
+function scrollToLatest() {
+  if (!lockToRealtime) return;
+  chart.timeScale().scrollToRealTime();
+  if (volumeChart) {
+    volumeChart.timeScale().scrollToRealTime();
+  }
+  stochChart.timeScale().scrollToRealTime();
+}
+
+function setRealtimeLock(enabled) {
+  lockToRealtime = enabled;
+  if (realtimeToggle) {
+    realtimeToggle.textContent = `Realtime: ${enabled ? 'On' : 'Off'}`;
+    realtimeToggle.classList.toggle('off', !enabled);
+  }
+  if (enabled) {
+    scrollToLatest();
+  }
+}
+
+function attachManualScrollHandler(element) {
+  if (!element) return;
+  ['wheel', 'mousedown', 'touchstart'].forEach((eventName) => {
+    element.addEventListener(eventName, () => {
+      if (lockToRealtime) {
+        setRealtimeLock(false);
+      }
+    });
+  });
+}
+
+function connect() {
+  const socket = new WebSocket(wsUrl);
+
+  socket.addEventListener('open', () => {
+    setStatus(true);
+    socket.send(JSON.stringify({ type: 'snapshot_request' }));
+  });
+
+  socket.addEventListener('close', () => {
+    setStatus(false);
+    setTimeout(connect, 1500);
+  });
+
+  socket.addEventListener('message', (event) => {
+    const message = JSON.parse(event.data);
+    switch (message.type) {
+      case 'snapshot':
+        applySnapshot(message);
+        break;
+      case 'kline':
+        applyKline(message);
+        break;
+      case 'indicators':
+        applyIndicators(message);
+        break;
+      case 'signal':
+        addSignal(message.signal);
+        break;
+      default:
+        break;
+    }
+  });
+}
+
+connect();
+
+if (realtimeToggle) {
+  realtimeToggle.addEventListener('click', () => {
+    setRealtimeLock(!lockToRealtime);
+  });
+  setRealtimeLock(true);
+}
+
+attachManualScrollHandler(chartEl);
+attachManualScrollHandler(volumeEl);
+attachManualScrollHandler(stochEl);
+
+window.addEventListener('resize', () => {
+  chart.applyOptions({ width: chartEl.clientWidth, height: chartEl.clientHeight });
+  if (volumeChart && volumeEl) {
+    volumeChart.applyOptions({ width: volumeEl.clientWidth, height: volumeEl.clientHeight });
+  }
+  stochChart.applyOptions({ width: stochEl.clientWidth, height: stochEl.clientHeight });
+});
+
+chart.applyOptions({ width: chartEl.clientWidth, height: chartEl.clientHeight });
+if (volumeChart && volumeEl) {
+  volumeChart.applyOptions({ width: volumeEl.clientWidth, height: volumeEl.clientHeight });
+}
+stochChart.applyOptions({ width: stochEl.clientWidth, height: stochEl.clientHeight });
+
