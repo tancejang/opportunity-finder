@@ -4,8 +4,8 @@ const stochEl = document.getElementById('stoch-chart');
 const statusChip = document.getElementById('status-chip');
 const signalList = document.getElementById('signal-list');
 const stochMeta = document.getElementById('stoch-meta');
-const symbolLabel = document.getElementById('symbol-label');
-const intervalLabel = document.getElementById('interval-label');
+const symbolSelect = document.getElementById('symbol-select');
+const intervalSelect = document.getElementById('interval-select');
 const realtimeToggle = document.getElementById('realtime-toggle');
 
 const wsParam = new URLSearchParams(window.location.search).get('ws');
@@ -107,6 +107,9 @@ const dSeries = stochChart.addLineSeries({
 let markers = [];
 let syncing = false;
 let lockToRealtime = true;
+let socket = null;
+let currentSymbol = null;
+let currentInterval = null;
 const charts = [chart, stochChart];
 if (volumeChart) {
   charts.push(volumeChart);
@@ -144,6 +147,64 @@ function setStatus(connected) {
   }
 }
 
+function setSelectOptions(select, options) {
+  if (!select) return;
+  select.innerHTML = '';
+  options.forEach((option) => {
+    const entry = document.createElement('option');
+    entry.value = option;
+    entry.textContent = option;
+    select.appendChild(entry);
+  });
+}
+
+function requestSnapshot(symbol, interval) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  if (!symbol || !interval) return;
+  socket.send(
+    JSON.stringify({
+      type: 'snapshot_request',
+      symbol,
+      interval,
+    }),
+  );
+}
+
+function applyConfig(message) {
+  if (symbolSelect && Array.isArray(message.symbols)) {
+    setSelectOptions(symbolSelect, message.symbols);
+  }
+  if (intervalSelect && Array.isArray(message.intervals)) {
+    setSelectOptions(intervalSelect, message.intervals);
+  }
+
+  currentSymbol =
+    currentSymbol && message.symbols && message.symbols.includes(currentSymbol)
+      ? currentSymbol
+      : message.default_symbol;
+  currentInterval =
+    currentInterval && message.intervals && message.intervals.includes(currentInterval)
+      ? currentInterval
+      : message.default_interval;
+
+  if (symbolSelect && currentSymbol) {
+    symbolSelect.value = currentSymbol;
+  }
+  if (intervalSelect && currentInterval) {
+    intervalSelect.value = currentInterval;
+  }
+
+  requestSnapshot(currentSymbol, currentInterval);
+}
+
+function isCurrent(message) {
+  return (
+    message &&
+    message.symbol === currentSymbol &&
+    message.interval === currentInterval
+  );
+}
+
 function candleToVolume(candle) {
   return {
     time: candle.time,
@@ -154,11 +215,15 @@ function candleToVolume(candle) {
 
 function applySnapshot(message) {
   resetSignals();
-  if (symbolLabel && message.symbol) {
-    symbolLabel.textContent = message.symbol;
+  if (message.symbol && message.interval) {
+    currentSymbol = message.symbol;
+    currentInterval = message.interval;
   }
-  if (intervalLabel && message.interval) {
-    intervalLabel.textContent = message.interval;
+  if (symbolSelect && currentSymbol) {
+    symbolSelect.value = currentSymbol;
+  }
+  if (intervalSelect && currentInterval) {
+    intervalSelect.value = currentInterval;
   }
   candleSeries.setData(message.candles);
   volumeSeries.setData(message.candles.map(candleToVolume));
@@ -349,11 +414,13 @@ function attachManualScrollHandler(element) {
 }
 
 function connect() {
-  const socket = new WebSocket(wsUrl);
+  socket = new WebSocket(wsUrl);
 
   socket.addEventListener('open', () => {
     setStatus(true);
-    socket.send(JSON.stringify({ type: 'snapshot_request' }));
+    if (currentSymbol && currentInterval) {
+      requestSnapshot(currentSymbol, currentInterval);
+    }
   });
 
   socket.addEventListener('close', () => {
@@ -364,17 +431,26 @@ function connect() {
   socket.addEventListener('message', (event) => {
     const message = JSON.parse(event.data);
     switch (message.type) {
+      case 'config':
+        applyConfig(message);
+        break;
       case 'snapshot':
         applySnapshot(message);
         break;
       case 'kline':
-        applyKline(message);
+        if (isCurrent(message)) {
+          applyKline(message);
+        }
         break;
       case 'indicators':
-        applyIndicators(message);
+        if (isCurrent(message)) {
+          applyIndicators(message);
+        }
         break;
       case 'signal':
-        addSignal(message.signal);
+        if (isCurrent(message)) {
+          addSignal(message.signal);
+        }
         break;
       default:
         break;
@@ -389,6 +465,20 @@ if (realtimeToggle) {
     setRealtimeLock(!lockToRealtime);
   });
   setRealtimeLock(true);
+}
+
+if (symbolSelect) {
+  symbolSelect.addEventListener('change', () => {
+    currentSymbol = symbolSelect.value;
+    requestSnapshot(currentSymbol, currentInterval);
+  });
+}
+
+if (intervalSelect) {
+  intervalSelect.addEventListener('change', () => {
+    currentInterval = intervalSelect.value;
+    requestSnapshot(currentSymbol, currentInterval);
+  });
 }
 
 attachManualScrollHandler(chartEl);

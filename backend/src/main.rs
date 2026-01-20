@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,8 +34,12 @@ struct Config {
 
 #[derive(Debug, Deserialize, Clone)]
 struct BinanceConfig {
-    symbol: String,
-    interval: String,
+    symbol: Option<String>,
+    interval: Option<String>,
+    symbols: Option<Vec<String>>,
+    intervals: Option<Vec<String>>,
+    default_symbol: Option<String>,
+    default_interval: Option<String>,
     backfill_candles: usize,
     rest_base_url: String,
     ws_base_url: String,
@@ -97,6 +102,12 @@ struct MarketState {
     signals: Vec<UiSignal>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MarketKey {
+    symbol: String,
+    interval: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct UiCandle {
     time: i64,
@@ -141,6 +152,12 @@ struct LinePoint {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OutgoingMessage {
+    Config {
+        symbols: Vec<String>,
+        intervals: Vec<String>,
+        default_symbol: String,
+        default_interval: String,
+    },
     Snapshot {
         symbol: String,
         interval: String,
@@ -151,6 +168,8 @@ enum OutgoingMessage {
         signals: Vec<UiSignal>,
     },
     Kline {
+        symbol: String,
+        interval: String,
         candle: UiCandle,
         is_final: bool,
     },
@@ -158,10 +177,14 @@ enum OutgoingMessage {
         data: UiTick,
     },
     Indicators {
+        symbol: String,
+        interval: String,
         stoch_k: Vec<IndicatorPoint>,
         stoch_d: Vec<IndicatorPoint>,
     },
     Signal {
+        symbol: String,
+        interval: String,
         signal: UiSignal,
     },
 }
@@ -170,6 +193,8 @@ enum OutgoingMessage {
 struct ClientMessage {
     #[serde(rename = "type")]
     kind: String,
+    symbol: Option<String>,
+    interval: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,8 +225,6 @@ struct BinanceKline {
 struct BinanceBookTicker {
     #[serde(rename = "E")]
     event_time: i64,
-    #[serde(rename = "s")]
-    symbol: String,
     #[serde(rename = "b")]
     best_bid: String,
     #[serde(rename = "a")]
@@ -210,17 +233,28 @@ struct BinanceBookTicker {
 
 #[derive(Debug)]
 enum Event {
-    Kline(BinanceKlineEvent),
-    BookTicker(BinanceBookTicker),
+    Kline {
+        symbol: String,
+        interval: String,
+        event: BinanceKlineEvent,
+    },
+    BookTicker {
+        symbol: String,
+        event: BinanceBookTicker,
+    },
 }
 
 #[derive(Clone)]
 struct AppState {
-    state: Arc<RwLock<MarketState>>,
+    state: Arc<RwLock<HashMap<MarketKey, MarketState>>>,
     broadcaster: broadcast::Sender<String>,
     indicator_config: Arc<StochRsiDivergenceConfig>,
-    symbol: Arc<String>,
-    interval: Arc<String>,
+    symbols: Arc<Vec<String>>,
+    intervals: Arc<Vec<String>>,
+    default_symbol: Arc<String>,
+    default_interval: Arc<String>,
+    symbol_to_stream: Arc<HashMap<String, String>>,
+    stream_to_symbol: Arc<HashMap<String, String>>,
 }
 
 #[tokio::main]
@@ -232,30 +266,51 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config_path = resolve_config_path(&args.config)?;
     let config = load_config(&config_path)?;
-    let symbol = normalize_symbol(&config.binance.symbol);
     info!("Using config: {}", config_path.display());
+    let resolved = resolve_markets(&config.binance)?;
 
-    let mut backfill = fetch_backfill(&config.binance, &symbol).await?;
-    let current = backfill.pop();
-    let mut state = MarketState {
-        candles: backfill,
-        current,
-        stoch_k: Vec::new(),
-        stoch_d: Vec::new(),
-        last_bullish_time: None,
-        last_bearish_time: None,
-        last_volume_spike_time: None,
-        signals: Vec::new(),
-    };
-    update_indicators(&mut state, &config.params.indicator.stochrsidivergence);
+    let mut states = HashMap::new();
+    for symbol in &resolved.symbols {
+        let stream_symbol = resolved
+            .symbol_to_stream
+            .get(symbol)
+            .ok_or_else(|| anyhow::anyhow!("Missing stream symbol for {symbol}"))?;
+        for interval in &resolved.intervals {
+            let mut backfill =
+                fetch_backfill(&config.binance, stream_symbol, interval).await?;
+            let current = backfill.pop();
+            let mut state = MarketState {
+                candles: backfill,
+                current,
+                stoch_k: Vec::new(),
+                stoch_d: Vec::new(),
+                last_bullish_time: None,
+                last_bearish_time: None,
+                last_volume_spike_time: None,
+                signals: Vec::new(),
+            };
+            update_indicators(&mut state, &config.params.indicator.stochrsidivergence);
+            states.insert(
+                MarketKey {
+                    symbol: stream_symbol.clone(),
+                    interval: interval.clone(),
+                },
+                state,
+            );
+        }
+    }
 
     let (broadcaster, _) = broadcast::channel(100);
     let app_state = AppState {
-        state: Arc::new(RwLock::new(state)),
+        state: Arc::new(RwLock::new(states)),
         broadcaster: broadcaster.clone(),
         indicator_config: Arc::new(config.params.indicator.stochrsidivergence.clone()),
-        symbol: Arc::new(config.binance.symbol.clone()),
-        interval: Arc::new(config.binance.interval.clone()),
+        symbols: Arc::new(resolved.symbols.clone()),
+        intervals: Arc::new(resolved.intervals.clone()),
+        default_symbol: Arc::new(resolved.default_symbol.clone()),
+        default_interval: Arc::new(resolved.default_interval.clone()),
+        symbol_to_stream: Arc::new(resolved.symbol_to_stream.clone()),
+        stream_to_symbol: Arc::new(resolved.stream_to_symbol.clone()),
     };
 
     let server_config = config.server.clone();
@@ -267,24 +322,42 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let (event_tx, mut event_rx) = mpsc::channel::<Event>(200);
-    let kline_url = format!(
-        "{}/ws/{}@kline_{}",
-        config.binance.ws_base_url,
-        symbol.to_lowercase(),
-        config.binance.interval
-    );
-    let book_ticker_url = format!(
-        "{}/ws/{}@{}",
-        config.binance.ws_base_url,
-        symbol.to_lowercase(),
-        config.binance.tick_stream
-    );
+    let mut ticker_symbols = HashSet::new();
+    for symbol in &resolved.symbols {
+        let stream_symbol = resolved
+            .symbol_to_stream
+            .get(symbol)
+            .ok_or_else(|| anyhow::anyhow!("Missing stream symbol for {symbol}"))?
+            .clone();
+        ticker_symbols.insert(stream_symbol.clone());
+        for interval in &resolved.intervals {
+            let kline_url = format!(
+                "{}/ws/{}@kline_{}",
+                config.binance.ws_base_url,
+                stream_symbol.to_lowercase(),
+                interval
+            );
+            let kline_tx = event_tx.clone();
+            let symbol_clone = stream_symbol.clone();
+            let interval_clone = interval.clone();
+            tokio::spawn(async move {
+                stream_kline(kline_url, kline_tx, symbol_clone, interval_clone).await
+            });
+        }
+    }
 
-    let kline_tx = event_tx.clone();
-    tokio::spawn(async move { stream_kline(kline_url, kline_tx).await });
-
-    let ticker_tx = event_tx.clone();
-    tokio::spawn(async move { stream_book_ticker(book_ticker_url, ticker_tx).await });
+    for stream_symbol in ticker_symbols {
+        let book_ticker_url = format!(
+            "{}/ws/{}@{}",
+            config.binance.ws_base_url,
+            stream_symbol.to_lowercase(),
+            config.binance.tick_stream
+        );
+        let ticker_tx = event_tx.clone();
+        tokio::spawn(async move {
+            stream_book_ticker(book_ticker_url, ticker_tx, stream_symbol).await
+        });
+    }
 
     while let Some(event) = event_rx.recv().await {
         handle_event(event, &config, &app_state).await;
@@ -319,6 +392,76 @@ fn normalize_symbol(symbol: &str) -> String {
         .to_uppercase()
 }
 
+struct ResolvedMarkets {
+    symbols: Vec<String>,
+    intervals: Vec<String>,
+    default_symbol: String,
+    default_interval: String,
+    symbol_to_stream: HashMap<String, String>,
+    stream_to_symbol: HashMap<String, String>,
+}
+
+fn resolve_markets(config: &BinanceConfig) -> anyhow::Result<ResolvedMarkets> {
+    let mut symbols = if let Some(list) = &config.symbols {
+        list.clone()
+    } else if let Some(symbol) = &config.symbol {
+        vec![symbol.clone()]
+    } else {
+        Vec::new()
+    };
+
+    if symbols.is_empty() {
+        return Err(anyhow::anyhow!("No symbols configured"));
+    }
+
+    let mut intervals = if let Some(list) = &config.intervals {
+        list.clone()
+    } else if let Some(interval) = &config.interval {
+        vec![interval.clone()]
+    } else {
+        Vec::new()
+    };
+
+    if intervals.is_empty() {
+        return Err(anyhow::anyhow!("No intervals configured"));
+    }
+
+    let default_symbol = config
+        .default_symbol
+        .clone()
+        .or_else(|| symbols.first().cloned())
+        .ok_or_else(|| anyhow::anyhow!("Missing default symbol"))?;
+    if !symbols.contains(&default_symbol) {
+        symbols.push(default_symbol.clone());
+    }
+
+    let default_interval = config
+        .default_interval
+        .clone()
+        .or_else(|| intervals.first().cloned())
+        .ok_or_else(|| anyhow::anyhow!("Missing default interval"))?;
+    if !intervals.contains(&default_interval) {
+        intervals.push(default_interval.clone());
+    }
+
+    let mut symbol_to_stream = HashMap::new();
+    let mut stream_to_symbol = HashMap::new();
+    for symbol in &symbols {
+        let stream = normalize_symbol(symbol);
+        symbol_to_stream.insert(symbol.clone(), stream.clone());
+        stream_to_symbol.insert(stream, symbol.clone());
+    }
+
+    Ok(ResolvedMarkets {
+        symbols,
+        intervals,
+        default_symbol,
+        default_interval,
+        symbol_to_stream,
+        stream_to_symbol,
+    })
+}
+
 async fn run_ws_server(config: ServerConfig, state: AppState) -> anyhow::Result<()> {
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let cors = CorsLayer::new()
@@ -344,7 +487,22 @@ async fn ws_handler(
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
-    if let Ok(snapshot) = build_snapshot(&state).await {
+    let config_msg = OutgoingMessage::Config {
+        symbols: state.symbols.as_ref().clone(),
+        intervals: state.intervals.as_ref().clone(),
+        default_symbol: state.default_symbol.as_ref().clone(),
+        default_interval: state.default_interval.as_ref().clone(),
+    };
+    if send_json(&mut socket, &config_msg).await.is_err() {
+        return;
+    }
+    if let Ok(Some(snapshot)) = build_snapshot(
+        &state,
+        state.default_symbol.as_ref(),
+        state.default_interval.as_ref(),
+    )
+    .await
+    {
         if send_json(&mut socket, &snapshot).await.is_err() {
             return;
         }
@@ -372,7 +530,17 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     Some(Ok(AxumMessage::Text(text))) => {
                         if let Ok(message) = serde_json::from_str::<ClientMessage>(&text) {
                             if message.kind == "snapshot_request" {
-                                if let Ok(snapshot) = build_snapshot(&state).await {
+                                let symbol = message
+                                    .symbol
+                                    .as_deref()
+                                    .unwrap_or(state.default_symbol.as_ref());
+                                let interval = message
+                                    .interval
+                                    .as_deref()
+                                    .unwrap_or(state.default_interval.as_ref());
+                                if let Ok(Some(snapshot)) =
+                                    build_snapshot(&state, symbol, interval).await
+                                {
                                     if send_json(&mut socket, &snapshot).await.is_err() {
                                         break;
                                     }
@@ -391,27 +559,52 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
 }
 
-async fn build_snapshot(state: &AppState) -> anyhow::Result<OutgoingMessage> {
+async fn build_snapshot(
+    state: &AppState,
+    symbol: &str,
+    interval: &str,
+) -> anyhow::Result<Option<OutgoingMessage>> {
+    let stream_symbol = state
+        .symbol_to_stream
+        .get(symbol)
+        .cloned()
+        .unwrap_or_else(|| normalize_symbol(symbol));
+    let key = MarketKey {
+        symbol: stream_symbol.clone(),
+        interval: interval.to_string(),
+    };
     let locked = state.state.read().await;
-    let mut snapshot_candles = locked.candles.clone();
-    if let Some(current) = &locked.current {
+    let market = match locked.get(&key) {
+        Some(market) => market,
+        None => {
+            warn!("Snapshot requested for unknown market {symbol} {interval}");
+            return Ok(None);
+        }
+    };
+    let mut snapshot_candles = market.candles.clone();
+    if let Some(current) = &market.current {
         snapshot_candles.push(current.clone());
     }
     let (stoch_k_series, stoch_d_series) =
         compute_stoch_series(&snapshot_candles, &state.indicator_config);
     let candles = snapshot_candles.iter().map(to_ui_candle).collect();
-    let current = locked.current.as_ref().map(to_ui_candle);
+    let current = market.current.as_ref().map(to_ui_candle);
     let stoch_k = build_indicator_points(&snapshot_candles, &stoch_k_series);
     let stoch_d = build_indicator_points(&snapshot_candles, &stoch_d_series);
-    Ok(OutgoingMessage::Snapshot {
-        symbol: state.symbol.as_ref().to_string(),
-        interval: state.interval.as_ref().to_string(),
+    let display_symbol = state
+        .stream_to_symbol
+        .get(&stream_symbol)
+        .cloned()
+        .unwrap_or_else(|| symbol.to_string());
+    Ok(Some(OutgoingMessage::Snapshot {
+        symbol: display_symbol,
+        interval: interval.to_string(),
         candles,
         current,
         stoch_k,
         stoch_d,
-        signals: locked.signals.clone(),
-    })
+        signals: market.signals.clone(),
+    }))
 }
 
 fn to_ui_candle(candle: &Candle) -> UiCandle {
@@ -450,10 +643,11 @@ async fn send_json(socket: &mut WebSocket, msg: &OutgoingMessage) -> anyhow::Res
 async fn fetch_backfill(
     config: &BinanceConfig,
     symbol: &str,
+    interval: &str,
 ) -> anyhow::Result<Vec<Candle>> {
     let url = format!(
         "{}/fapi/v1/klines?symbol={}&interval={}&limit={}",
-        config.rest_base_url, symbol, config.interval, config.backfill_candles
+        config.rest_base_url, symbol, interval, config.backfill_candles
     );
     let response = reqwest::get(&url).await?.error_for_status()?;
     let data: Vec<Vec<serde_json::Value>> = response.json().await?;
@@ -489,17 +683,22 @@ fn parse_f64(value: &serde_json::Value) -> Option<f64> {
     }
 }
 
-async fn stream_kline(url: String, sender: mpsc::Sender<Event>) {
-    stream_binance(url, sender, StreamKind::Kline).await
+async fn stream_kline(
+    url: String,
+    sender: mpsc::Sender<Event>,
+    symbol: String,
+    interval: String,
+) {
+    stream_binance(url, sender, StreamKind::Kline { symbol, interval }).await
 }
 
-async fn stream_book_ticker(url: String, sender: mpsc::Sender<Event>) {
-    stream_binance(url, sender, StreamKind::BookTicker).await
+async fn stream_book_ticker(url: String, sender: mpsc::Sender<Event>, symbol: String) {
+    stream_binance(url, sender, StreamKind::BookTicker { symbol }).await
 }
 
 enum StreamKind {
-    Kline,
-    BookTicker,
+    Kline { symbol: String, interval: String },
+    BookTicker { symbol: String },
 }
 
 async fn stream_binance(url: String, sender: mpsc::Sender<Event>, kind: StreamKind) {
@@ -511,18 +710,25 @@ async fn stream_binance(url: String, sender: mpsc::Sender<Event>, kind: StreamKi
                 while let Some(message) = read.next().await {
                     match message {
                         Ok(TungsteniteMessage::Text(text)) => {
-                            let event = match kind {
-                                StreamKind::Kline => {
+                            let event = match &kind {
+                                StreamKind::Kline { symbol, interval } => {
                                     serde_json::from_str::<BinanceKlineEvent>(&text)
-                                        .map(Event::Kline)
+                                        .map(|event| Event::Kline {
+                                            symbol: symbol.clone(),
+                                            interval: interval.clone(),
+                                            event,
+                                        })
                                         .map_err(|err| {
                                             warn!("Failed to parse kline: {err:?}");
                                             err
                                         })
                                 }
-                                StreamKind::BookTicker => {
+                                StreamKind::BookTicker { symbol } => {
                                     serde_json::from_str::<BinanceBookTicker>(&text)
-                                        .map(Event::BookTicker)
+                                        .map(|event| Event::BookTicker {
+                                            symbol: symbol.clone(),
+                                            event,
+                                        })
                                         .map_err(|err| {
                                             warn!("Failed to parse bookTicker: {err:?}");
                                             err
@@ -556,7 +762,11 @@ async fn stream_binance(url: String, sender: mpsc::Sender<Event>, kind: StreamKi
 
 async fn handle_event(event: Event, config: &Config, state: &AppState) {
     match event {
-        Event::Kline(kline_event) => {
+        Event::Kline {
+            symbol,
+            interval,
+            event: kline_event,
+        } => {
             let kline = kline_event.kline;
             let candle = Candle {
                 open_time: kline.open_time,
@@ -566,34 +776,57 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                 close: kline.close.parse().unwrap_or_default(),
                 volume: kline.volume.parse().unwrap_or_default(),
             };
+            let display_symbol = state
+                .stream_to_symbol
+                .get(&symbol)
+                .cloned()
+                .unwrap_or_else(|| symbol.clone());
+            let key = MarketKey {
+                symbol: symbol.clone(),
+                interval: interval.clone(),
+            };
             if kline.is_final {
                 let (indicators_msg, signals) = {
                     let mut locked = state.state.write().await;
-                    locked.current = None;
-                    match locked.candles.last_mut() {
+                    let market = match locked.get_mut(&key) {
+                        Some(market) => market,
+                        None => {
+                            warn!("Received kline for unknown market {display_symbol} {interval}");
+                            return;
+                        }
+                    };
+                    market.current = None;
+                    match market.candles.last_mut() {
                         Some(last) if last.open_time == candle.open_time => {
                             *last = candle.clone();
                         }
-                        _ => locked.candles.push(candle.clone()),
+                        _ => market.candles.push(candle.clone()),
                     }
-                    trim_candles(&mut locked.candles, config.binance.backfill_candles);
+                    trim_candles(&mut market.candles, config.binance.backfill_candles);
                     update_indicators(
-                        &mut locked,
+                        market,
                         &config.params.indicator.stochrsidivergence,
                     );
                     let signals = detect_signals(
-                        &mut locked,
+                        market,
                         &config.params,
                     );
-                    let stoch_k = build_indicator_points(&locked.candles, &locked.stoch_k);
-                    let stoch_d = build_indicator_points(&locked.candles, &locked.stoch_d);
+                    let stoch_k = build_indicator_points(&market.candles, &market.stoch_k);
+                    let stoch_d = build_indicator_points(&market.candles, &market.stoch_d);
                     (
-                        OutgoingMessage::Indicators { stoch_k, stoch_d },
+                        OutgoingMessage::Indicators {
+                            symbol: display_symbol.clone(),
+                            interval: interval.clone(),
+                            stoch_k,
+                            stoch_d,
+                        },
                         signals,
                     )
                 };
 
                 broadcast_json(&state.broadcaster, OutgoingMessage::Kline {
+                    symbol: display_symbol.clone(),
+                    interval: interval.clone(),
                     candle: to_ui_candle(&candle),
                     is_final: true,
                 });
@@ -601,27 +834,43 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                 for signal in signals {
                     broadcast_json(
                         &state.broadcaster,
-                        OutgoingMessage::Signal { signal },
+                        OutgoingMessage::Signal {
+                            symbol: display_symbol.clone(),
+                            interval: interval.clone(),
+                            signal,
+                        },
                     );
                 }
             } else {
                 {
                     let mut locked = state.state.write().await;
-                    locked.current = Some(candle.clone());
+                    if let Some(market) = locked.get_mut(&key) {
+                        market.current = Some(candle.clone());
+                    } else {
+                        warn!("Received kline for unknown market {display_symbol} {interval}");
+                        return;
+                    }
                 }
                 broadcast_json(
                     &state.broadcaster,
                     OutgoingMessage::Kline {
+                        symbol: display_symbol.clone(),
+                        interval: interval.clone(),
                         candle: to_ui_candle(&candle),
                         is_final: false,
                     },
                 );
             }
         }
-        Event::BookTicker(ticker) => {
+        Event::BookTicker { symbol, event: ticker } => {
+            let display_symbol = state
+                .stream_to_symbol
+                .get(&symbol)
+                .cloned()
+                .unwrap_or_else(|| symbol.clone());
             let tick = UiTick {
                 time: ticker.event_time / 1000,
-                symbol: ticker.symbol,
+                symbol: display_symbol,
                 bid: ticker.best_bid.parse().unwrap_or_default(),
                 ask: ticker.best_ask.parse().unwrap_or_default(),
             };
