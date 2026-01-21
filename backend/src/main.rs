@@ -144,6 +144,13 @@ struct UiSignal {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct UiSignalEnvelope {
+    symbol: String,
+    interval: String,
+    signal: UiSignal,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct LinePoint {
     time: i64,
     value: f64,
@@ -166,6 +173,7 @@ enum OutgoingMessage {
         stoch_k: Vec<IndicatorPoint>,
         stoch_d: Vec<IndicatorPoint>,
         signals: Vec<UiSignal>,
+        all_signals: Vec<UiSignalEnvelope>,
     },
     Kline {
         symbol: String,
@@ -596,6 +604,28 @@ async fn build_snapshot(
         .get(&stream_symbol)
         .cloned()
         .unwrap_or_else(|| symbol.to_string());
+
+    let mut all_signals = Vec::new();
+    for (key, market_state) in locked.iter() {
+        let display = state
+            .stream_to_symbol
+            .get(&key.symbol)
+            .cloned()
+            .unwrap_or_else(|| key.symbol.clone());
+        for signal in &market_state.signals {
+            all_signals.push(UiSignalEnvelope {
+                symbol: display.clone(),
+                interval: key.interval.clone(),
+                signal: signal.clone(),
+            });
+        }
+    }
+    all_signals.sort_by_key(|entry| entry.signal.time);
+    if all_signals.len() > 500 {
+        let drop_count = all_signals.len() - 500;
+        all_signals.drain(0..drop_count);
+    }
+
     Ok(Some(OutgoingMessage::Snapshot {
         symbol: display_symbol,
         interval: interval.to_string(),
@@ -604,6 +634,7 @@ async fn build_snapshot(
         stoch_k,
         stoch_d,
         signals: market.signals.clone(),
+        all_signals,
     }))
 }
 
@@ -1081,6 +1112,10 @@ fn detect_divergence(
         config.min_bars_between,
         config.max_bars_between,
     )?;
+    let last_index = candles.len().saturating_sub(1);
+    if last_index.saturating_sub(p2.index) > config.pivot_lookback {
+        return None;
+    }
 
     let osc_pivots = match kind {
         DivergenceKind::Bullish => find_pivot_lows_series(stoch_k, config.pivot_lookback),

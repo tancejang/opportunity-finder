@@ -119,6 +119,9 @@ const divergenceLines = {
   stoch: [],
 };
 const maxDivergenceLines = 20;
+const maxSignalCards = 200;
+let logSignals = [];
+let logSignalKeys = new Set();
 
 function syncRange(sourceChart, range) {
   if (syncing || !range) return;
@@ -197,12 +200,8 @@ function applyConfig(message) {
   requestSnapshot(currentSymbol, currentInterval);
 }
 
-function isCurrent(message) {
-  return (
-    message &&
-    message.symbol === currentSymbol &&
-    message.interval === currentInterval
-  );
+function isCurrentMarket(symbol, interval) {
+  return symbol === currentSymbol && interval === currentInterval;
 }
 
 function candleToVolume(candle) {
@@ -214,7 +213,7 @@ function candleToVolume(candle) {
 }
 
 function applySnapshot(message) {
-  resetSignals();
+  resetChartSignals();
   if (message.symbol && message.interval) {
     currentSymbol = message.symbol;
     currentInterval = message.interval;
@@ -240,8 +239,12 @@ function applySnapshot(message) {
   }
   stochChart.timeScale().fitContent();
   if (message.signals && message.signals.length) {
-    const historical = [...message.signals].reverse();
-    historical.forEach((signal) => addSignal(signal, true));
+    message.signals.forEach((signal) => addSignalToCharts(signal));
+  }
+  if (message.all_signals && message.all_signals.length) {
+    setSignalLog(message.all_signals);
+  } else {
+    setSignalLog([]);
   }
 }
 
@@ -258,7 +261,14 @@ function applyKline(message) {
   scrollToLatest();
 }
 
-function addSignal(signal) {
+function handleSignalEnvelope(envelope) {
+  upsertSignalLog(envelope);
+  if (isCurrentMarket(envelope.symbol, envelope.interval)) {
+    addSignalToCharts(envelope.signal);
+  }
+}
+
+function addSignalToCharts(signal) {
   const marker = signalMarker(signal);
   if (marker) {
     markers.push(marker);
@@ -267,7 +277,6 @@ function addSignal(signal) {
     }
     candleSeries.setMarkers(markers);
   }
-  prependSignalCard(signal);
   if (signal.price_line && signal.osc_line) {
     drawDivergenceLines(signal);
   }
@@ -336,25 +345,61 @@ function drawDivergenceLines(signal) {
   }
 }
 
-function resetSignals() {
+function resetChartSignals() {
   markers = [];
   candleSeries.setMarkers([]);
   divergenceLines.price.forEach((series) => chart.removeSeries(series));
   divergenceLines.stoch.forEach((series) => stochChart.removeSeries(series));
   divergenceLines.price = [];
   divergenceLines.stoch = [];
-  if (signalList) {
-    signalList.innerHTML = '';
-  }
 }
 
-function prependSignalCard(signal) {
+function setSignalLog(signals) {
+  logSignals = Array.isArray(signals) ? [...signals] : [];
+  logSignalKeys = new Set(logSignals.map(signalKey));
+  sortSignalLog();
+  renderSignalLog();
+}
+
+function upsertSignalLog(envelope) {
+  const key = signalKey(envelope);
+  if (logSignalKeys.has(key)) {
+    return;
+  }
+  logSignalKeys.add(key);
+  logSignals.push(envelope);
+  if (logSignals.length > maxSignalCards) {
+    logSignals = logSignals.slice(logSignals.length - maxSignalCards);
+    logSignalKeys = new Set(logSignals.map(signalKey));
+  }
+  sortSignalLog();
+  renderSignalLog();
+}
+
+function sortSignalLog() {
+  logSignals.sort((a, b) => b.signal.time - a.signal.time);
+}
+
+function renderSignalLog() {
+  if (!signalList) return;
+  signalList.innerHTML = '';
+  logSignals.forEach((envelope) => {
+    appendSignalCard(envelope);
+  });
+}
+
+function signalKey(envelope) {
+  return `${envelope.symbol}|${envelope.interval}|${envelope.signal.kind}|${envelope.signal.time}`;
+}
+
+function appendSignalCard(envelope) {
+  const signal = envelope.signal;
   const card = document.createElement('div');
   card.className = 'signal-card';
 
   const type = document.createElement('div');
   type.className = 'signal-type';
-  type.textContent = signal.kind.replace(/_/g, ' ');
+  type.textContent = `${envelope.symbol} ${envelope.interval} · ${signal.kind.replace(/_/g, ' ')}`;
 
   const meta = document.createElement('div');
   meta.className = 'signal-meta';
@@ -363,12 +408,7 @@ function prependSignalCard(signal) {
 
   card.appendChild(type);
   card.appendChild(meta);
-  signalList.prepend(card);
-
-  const children = signalList.querySelectorAll('.signal-card');
-  if (children.length > 50) {
-    children[children.length - 1].remove();
-  }
+  signalList.appendChild(card);
 }
 
 function updateStochMeta(kData, dData) {
@@ -438,19 +478,17 @@ function connect() {
         applySnapshot(message);
         break;
       case 'kline':
-        if (isCurrent(message)) {
+        if (isCurrentMarket(message.symbol, message.interval)) {
           applyKline(message);
         }
         break;
       case 'indicators':
-        if (isCurrent(message)) {
+        if (isCurrentMarket(message.symbol, message.interval)) {
           applyIndicators(message);
         }
         break;
       case 'signal':
-        if (isCurrent(message)) {
-          addSignal(message.signal);
-        }
+        handleSignalEnvelope(message);
         break;
       default:
         break;
