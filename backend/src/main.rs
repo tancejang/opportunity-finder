@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -30,6 +31,7 @@ struct Config {
     binance: BinanceConfig,
     server: ServerConfig,
     params: ParamsConfig,
+    notifications: Option<NotificationsConfig>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -61,6 +63,7 @@ struct ParamsConfig {
 #[derive(Debug, Deserialize, Clone)]
 struct IndicatorConfig {
     stochrsidivergence: StochRsiDivergenceConfig,
+    ema: EmaConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -75,9 +78,21 @@ struct StochRsiDivergenceConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+struct EmaConfig {
+    length: usize,
+}
+
+#[derive(Debug, Deserialize, Clone)]
 struct VolumeSpikeConfig {
     sma_length: usize,
     multiplier: f64,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct NotificationsConfig {
+    ntfy_topic: Option<String>,
+    ntfy_base_url: Option<String>,
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,9 +111,9 @@ struct MarketState {
     current: Option<Candle>,
     stoch_k: Vec<Option<f64>>,
     stoch_d: Vec<Option<f64>>,
+    ema: Vec<Option<f64>>,
     last_bullish_time: Option<i64>,
     last_bearish_time: Option<i64>,
-    last_volume_spike_time: Option<i64>,
     signals: Vec<UiSignal>,
 }
 
@@ -135,6 +150,7 @@ struct UiTick {
 #[derive(Debug, Clone, Serialize)]
 struct UiSignal {
     kind: String,
+    side: String,
     time: i64,
     price: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,6 +188,7 @@ enum OutgoingMessage {
         current: Option<UiCandle>,
         stoch_k: Vec<IndicatorPoint>,
         stoch_d: Vec<IndicatorPoint>,
+        ema: Vec<IndicatorPoint>,
         signals: Vec<UiSignal>,
         all_signals: Vec<UiSignalEnvelope>,
     },
@@ -189,6 +206,7 @@ enum OutgoingMessage {
         interval: String,
         stoch_k: Vec<IndicatorPoint>,
         stoch_d: Vec<IndicatorPoint>,
+        ema: Vec<IndicatorPoint>,
     },
     Signal {
         symbol: String,
@@ -257,12 +275,15 @@ struct AppState {
     state: Arc<RwLock<HashMap<MarketKey, MarketState>>>,
     broadcaster: broadcast::Sender<String>,
     indicator_config: Arc<StochRsiDivergenceConfig>,
+    ema_config: Arc<EmaConfig>,
     symbols: Arc<Vec<String>>,
     intervals: Arc<Vec<String>>,
     default_symbol: Arc<String>,
     default_interval: Arc<String>,
     symbol_to_stream: Arc<HashMap<String, String>>,
     stream_to_symbol: Arc<HashMap<String, String>>,
+    notifications: Arc<NotificationsConfig>,
+    http_client: Arc<reqwest::Client>,
 }
 
 #[tokio::main]
@@ -292,12 +313,16 @@ async fn main() -> anyhow::Result<()> {
                 current,
                 stoch_k: Vec::new(),
                 stoch_d: Vec::new(),
+                ema: Vec::new(),
                 last_bullish_time: None,
                 last_bearish_time: None,
-                last_volume_spike_time: None,
                 signals: Vec::new(),
             };
-            update_indicators(&mut state, &config.params.indicator.stochrsidivergence);
+            update_indicators(
+                &mut state,
+                &config.params.indicator.stochrsidivergence,
+                &config.params.indicator.ema,
+            );
             states.insert(
                 MarketKey {
                     symbol: stream_symbol.clone(),
@@ -313,13 +338,27 @@ async fn main() -> anyhow::Result<()> {
         state: Arc::new(RwLock::new(states)),
         broadcaster: broadcaster.clone(),
         indicator_config: Arc::new(config.params.indicator.stochrsidivergence.clone()),
+        ema_config: Arc::new(config.params.indicator.ema.clone()),
         symbols: Arc::new(resolved.symbols.clone()),
         intervals: Arc::new(resolved.intervals.clone()),
         default_symbol: Arc::new(resolved.default_symbol.clone()),
         default_interval: Arc::new(resolved.default_interval.clone()),
         symbol_to_stream: Arc::new(resolved.symbol_to_stream.clone()),
         stream_to_symbol: Arc::new(resolved.stream_to_symbol.clone()),
+        notifications: Arc::new(config.notifications.clone().unwrap_or(NotificationsConfig {
+            ntfy_topic: None,
+            ntfy_base_url: None,
+            enabled: None,
+        })),
+        http_client: Arc::new(reqwest::Client::new()),
     };
+
+    let startup_state = app_state.clone();
+    tokio::spawn(async move {
+        if let Err(err) = send_startup_notification(&startup_state).await {
+            warn!("Startup notification failed: {err:?}");
+        }
+    });
 
     let server_config = config.server.clone();
     let server_state = app_state.clone();
@@ -595,10 +634,12 @@ async fn build_snapshot(
     }
     let (stoch_k_series, stoch_d_series) =
         compute_stoch_series(&snapshot_candles, &state.indicator_config);
+    let ema_series = compute_ema_series(&snapshot_candles, state.ema_config.length);
     let candles = snapshot_candles.iter().map(to_ui_candle).collect();
     let current = market.current.as_ref().map(to_ui_candle);
     let stoch_k = build_indicator_points(&snapshot_candles, &stoch_k_series);
     let stoch_d = build_indicator_points(&snapshot_candles, &stoch_d_series);
+    let ema = build_indicator_points(&snapshot_candles, &ema_series);
     let display_symbol = state
         .stream_to_symbol
         .get(&stream_symbol)
@@ -633,6 +674,7 @@ async fn build_snapshot(
         current,
         stoch_k,
         stoch_d,
+        ema,
         signals: market.signals.clone(),
         all_signals,
     }))
@@ -837,6 +879,7 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                     update_indicators(
                         market,
                         &config.params.indicator.stochrsidivergence,
+                        &config.params.indicator.ema,
                     );
                     let signals = detect_signals(
                         market,
@@ -844,12 +887,14 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                     );
                     let stoch_k = build_indicator_points(&market.candles, &market.stoch_k);
                     let stoch_d = build_indicator_points(&market.candles, &market.stoch_d);
+                    let ema = build_indicator_points(&market.candles, &market.ema);
                     (
                         OutgoingMessage::Indicators {
                             symbol: display_symbol.clone(),
                             interval: interval.clone(),
                             stoch_k,
                             stoch_d,
+                            ema,
                         },
                         signals,
                     )
@@ -868,9 +913,25 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                         OutgoingMessage::Signal {
                             symbol: display_symbol.clone(),
                             interval: interval.clone(),
-                            signal,
+                            signal: signal.clone(),
                         },
                     );
+                    let notify_signal = signal;
+                    let notify_symbol = display_symbol.clone();
+                    let notify_interval = interval.clone();
+                    let notify_state = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = send_notification(
+                            &notify_state,
+                            notify_symbol,
+                            notify_interval,
+                            notify_signal,
+                        )
+                        .await
+                        {
+                            warn!("Notification failed: {err:?}");
+                        }
+                    });
                 }
             } else {
                 {
@@ -923,10 +984,89 @@ fn broadcast_json(sender: &broadcast::Sender<String>, msg: OutgoingMessage) {
     }
 }
 
-fn update_indicators(state: &mut MarketState, config: &StochRsiDivergenceConfig) {
-    let (k, d) = compute_stoch_series(&state.candles, config);
+async fn send_notification(
+    state: &AppState,
+    symbol: String,
+    interval: String,
+    signal: UiSignal,
+) -> anyhow::Result<()> {
+    let body = format_signal_message(&symbol, &interval, &signal);
+    post_notification(state, body).await
+}
+
+async fn send_startup_notification(state: &AppState) -> anyhow::Result<()> {
+    let body = format_startup_message(state);
+    post_notification(state, body).await
+}
+
+fn current_unix_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn format_signal_message(symbol: &str, interval: &str, signal: &UiSignal) -> String {
+    format!(
+        "Signal: {side} ({kind})\nMarket: {symbol} {interval}\nPrice: {price:.4}\nTime (unix): {time}",
+        side = signal.side,
+        kind = signal.kind,
+        symbol = symbol,
+        interval = interval,
+        price = signal.price,
+        time = signal.time
+    )
+}
+
+fn format_startup_message(state: &AppState) -> String {
+    let symbols = state.symbols.join(", ");
+    let intervals = state.intervals.join(", ");
+    let time = current_unix_timestamp();
+    format!(
+        "Startup\nTime (unix): {time}\nSymbols: {symbols}\nIntervals: {intervals}\nDefault: {default_symbol} {default_interval}",
+        time = time,
+        symbols = symbols,
+        intervals = intervals,
+        default_symbol = state.default_symbol,
+        default_interval = state.default_interval
+    )
+}
+
+async fn post_notification(state: &AppState, body: String) -> anyhow::Result<()> {
+    let enabled = state.notifications.enabled.unwrap_or(true);
+    let topic = match state.notifications.ntfy_topic.as_ref() {
+        Some(topic) if !topic.trim().is_empty() => topic.trim().to_string(),
+        _ => return Ok(()),
+    };
+    if !enabled {
+        return Ok(());
+    }
+    let base_url = state
+        .notifications
+        .ntfy_base_url
+        .as_deref()
+        .unwrap_or("https://ntfy.sh")
+        .trim_end_matches('/');
+    let url = format!("{}/{}", base_url, topic);
+    state
+        .http_client
+        .post(url)
+        .body(body)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+fn update_indicators(
+    state: &mut MarketState,
+    stoch_config: &StochRsiDivergenceConfig,
+    ema_config: &EmaConfig,
+) {
+    let (k, d) = compute_stoch_series(&state.candles, stoch_config);
     state.stoch_k = k;
     state.stoch_d = d;
+    state.ema = compute_ema_series(&state.candles, ema_config.length);
 }
 
 fn compute_stoch_series(
@@ -941,6 +1081,28 @@ fn compute_stoch_series(
     let k = k.into_iter().map(|v| v.map(|v| v * 100.0)).collect();
     let d = d.into_iter().map(|v| v.map(|v| v * 100.0)).collect();
     (k, d)
+}
+
+fn compute_ema_series(candles: &[Candle], length: usize) -> Vec<Option<f64>> {
+    let mut out = vec![None; candles.len()];
+    if length == 0 || candles.len() < length {
+        return out;
+    }
+    let mut sum = 0.0;
+    for i in 0..candles.len() {
+        sum += candles[i].close;
+        if i + 1 == length {
+            let mut ema = sum / length as f64;
+            out[i] = Some(ema);
+            let multiplier = 2.0 / (length as f64 + 1.0);
+            for j in (i + 1)..candles.len() {
+                ema = (candles[j].close - ema) * multiplier + ema;
+                out[j] = Some(ema);
+            }
+            break;
+        }
+    }
+    out
 }
 
 fn compute_rsi(closes: &[f64], length: usize) -> Vec<Option<f64>> {
@@ -1040,37 +1202,49 @@ fn detect_signals(state: &mut MarketState, params: &ParamsConfig) -> Vec<UiSigna
         return signals;
     }
 
-    if let Some(signal) = detect_divergence(
-        &state.candles,
-        &state.stoch_k,
-        &params.indicator.stochrsidivergence,
-        DivergenceKind::Bullish,
-    ) {
-        if state.last_bullish_time != Some(signal.time) {
-            state.last_bullish_time = Some(signal.time);
-            state.signals.push(signal.clone());
-            signals.push(signal);
+    let volume_spike = is_volume_spike(&state.candles, &params.volume_spike);
+    let ema_confirm_bull = is_ema_confirmed(&state.candles, &state.ema, EmaDirection::Bullish);
+    let ema_confirm_bear = is_ema_confirmed(&state.candles, &state.ema, EmaDirection::Bearish);
+
+    for flavor in [DivergenceFlavor::Regular, DivergenceFlavor::Hidden] {
+        if let Some(mut signal) = detect_divergence(
+            &state.candles,
+            &state.stoch_k,
+            &params.indicator.stochrsidivergence,
+            DivergenceKind::Bullish,
+            flavor,
+        ) {
+            if state.last_bullish_time != Some(signal.time) && (volume_spike || ema_confirm_bull) {
+                signal.kind = match flavor {
+                    DivergenceFlavor::Regular => "bullish_confluence".to_string(),
+                    DivergenceFlavor::Hidden => "bullish_hidden_confluence".to_string(),
+                };
+                signal.side = "LONG".to_string();
+                state.last_bullish_time = Some(signal.time);
+                state.signals.push(signal.clone());
+                signals.push(signal);
+            }
         }
     }
 
-    if let Some(signal) = detect_divergence(
-        &state.candles,
-        &state.stoch_k,
-        &params.indicator.stochrsidivergence,
-        DivergenceKind::Bearish,
-    ) {
-        if state.last_bearish_time != Some(signal.time) {
-            state.last_bearish_time = Some(signal.time);
-            state.signals.push(signal.clone());
-            signals.push(signal);
-        }
-    }
-
-    if let Some(signal) = detect_volume_spike(&state.candles, &params.volume_spike) {
-        if state.last_volume_spike_time != Some(signal.time) {
-            state.last_volume_spike_time = Some(signal.time);
-            state.signals.push(signal.clone());
-            signals.push(signal);
+    for flavor in [DivergenceFlavor::Regular, DivergenceFlavor::Hidden] {
+        if let Some(mut signal) = detect_divergence(
+            &state.candles,
+            &state.stoch_k,
+            &params.indicator.stochrsidivergence,
+            DivergenceKind::Bearish,
+            flavor,
+        ) {
+            if state.last_bearish_time != Some(signal.time) && (volume_spike || ema_confirm_bear) {
+                signal.kind = match flavor {
+                    DivergenceFlavor::Regular => "bearish_confluence".to_string(),
+                    DivergenceFlavor::Hidden => "bearish_hidden_confluence".to_string(),
+                };
+                signal.side = "SHORT".to_string();
+                state.last_bearish_time = Some(signal.time);
+                state.signals.push(signal.clone());
+                signals.push(signal);
+            }
         }
     }
 
@@ -1082,9 +1256,16 @@ fn detect_signals(state: &mut MarketState, params: &ParamsConfig) -> Vec<UiSigna
     signals
 }
 
+#[derive(Clone, Copy)]
 enum DivergenceKind {
     Bullish,
     Bearish,
+}
+
+#[derive(Clone, Copy)]
+enum DivergenceFlavor {
+    Regular,
+    Hidden,
 }
 
 #[derive(Clone, Copy)]
@@ -1098,6 +1279,7 @@ fn detect_divergence(
     stoch_k: &[Option<f64>],
     config: &StochRsiDivergenceConfig,
     kind: DivergenceKind,
+    flavor: DivergenceFlavor,
 ) -> Option<UiSignal> {
     if config.pivot_lookback == 0 || candles.len() <= config.pivot_lookback * 2 {
         return None;
@@ -1126,18 +1308,35 @@ fn detect_divergence(
     let osc2 = find_nearest_pivot(&osc_pivots, p2.index, max_offset)?;
     let candle2 = candles.get(p2.index)?;
 
-    let (matches_price, matches_osc) = match kind {
-        DivergenceKind::Bullish => (p2.value < p1.value, osc2.value > osc1.value),
-        DivergenceKind::Bearish => (p2.value > p1.value, osc2.value < osc1.value),
+    let (matches_price, matches_osc) = match (kind, flavor) {
+        (DivergenceKind::Bullish, DivergenceFlavor::Regular) => {
+            (p2.value < p1.value, osc2.value > osc1.value)
+        }
+        (DivergenceKind::Bullish, DivergenceFlavor::Hidden) => {
+            (p2.value > p1.value, osc2.value < osc1.value)
+        }
+        (DivergenceKind::Bearish, DivergenceFlavor::Regular) => {
+            (p2.value > p1.value, osc2.value < osc1.value)
+        }
+        (DivergenceKind::Bearish, DivergenceFlavor::Hidden) => {
+            (p2.value < p1.value, osc2.value > osc1.value)
+        }
     };
 
     if matches_price && matches_osc {
-        let kind_str = match kind {
-            DivergenceKind::Bullish => "bullish_divergence",
-            DivergenceKind::Bearish => "bearish_divergence",
+        let kind_str = match (kind, flavor) {
+            (DivergenceKind::Bullish, DivergenceFlavor::Regular) => "bullish_divergence",
+            (DivergenceKind::Bullish, DivergenceFlavor::Hidden) => "bullish_hidden_divergence",
+            (DivergenceKind::Bearish, DivergenceFlavor::Regular) => "bearish_divergence",
+            (DivergenceKind::Bearish, DivergenceFlavor::Hidden) => "bearish_hidden_divergence",
+        };
+        let side = match kind {
+            DivergenceKind::Bullish => "LONG",
+            DivergenceKind::Bearish => "SHORT",
         };
         return Some(UiSignal {
             kind: kind_str.to_string(),
+            side: side.to_string(),
             time: candle2.open_time / 1000,
             price: candle2.close,
             price_line: Some(vec![
@@ -1311,23 +1510,37 @@ fn last_pivot_pair(
     None
 }
 
-fn detect_volume_spike(candles: &[Candle], config: &VolumeSpikeConfig) -> Option<UiSignal> {
+enum EmaDirection {
+    Bullish,
+    Bearish,
+}
+
+fn is_ema_confirmed(candles: &[Candle], ema: &[Option<f64>], direction: EmaDirection) -> bool {
+    let last = match candles.last() {
+        Some(last) => last,
+        None => return false,
+    };
+    let ema_value = match ema.last().and_then(|value| *value) {
+        Some(value) => value,
+        None => return false,
+    };
+    match direction {
+        EmaDirection::Bullish => last.close > ema_value,
+        EmaDirection::Bearish => last.close < ema_value,
+    }
+}
+
+fn is_volume_spike(candles: &[Candle], config: &VolumeSpikeConfig) -> bool {
     if candles.len() < config.sma_length || config.sma_length == 0 {
-        return None;
+        return false;
     }
     let start = candles.len() - config.sma_length;
     let window = &candles[start..];
     let sum: f64 = window.iter().map(|c| c.volume).sum();
     let avg = sum / config.sma_length as f64;
-    let last = candles.last()?;
-    if last.volume > avg * config.multiplier {
-        return Some(UiSignal {
-            kind: "volume_spike".to_string(),
-            time: last.open_time / 1000,
-            price: last.close,
-            price_line: None,
-            osc_line: None,
-        });
-    }
-    None
+    let last = match candles.last() {
+        Some(last) => last,
+        None => return false,
+    };
+    last.volume > avg * config.multiplier
 }

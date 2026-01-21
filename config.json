@@ -23,11 +23,19 @@
         "pivot_lookback": 5,
         "min_bars_between": 14,
         "max_bars_between": 20
+      },
+      "ema": {
+        "length": 12
       }
     },
     "volume_spike": {
       "sma_length": 20,
       "multiplier": 2.0
     }
+  },
+  "notifications": {
+    "enabled": true,
+    "ntfy_base_url": "https://ntfy.sh",
+    "ntfy_topic": "GlhbWRvaW5naWp1c3Rob3BldGhhdHR"
   }
 }

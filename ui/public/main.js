@@ -37,6 +37,13 @@ const candleSeries = chart.addCandlestickSeries({
   wickDownColor: '#ff6b6b',
 });
 
+const emaSeries = chart.addLineSeries({
+  color: '#ffd166',
+  lineWidth: 2,
+  lastValueVisible: false,
+  priceLineVisible: false,
+});
+
 let volumeChart = null;
 let volumeSeries = null;
 
@@ -225,6 +232,9 @@ function applySnapshot(message) {
     intervalSelect.value = currentInterval;
   }
   candleSeries.setData(message.candles);
+  if (message.ema) {
+    emaSeries.setData(message.ema);
+  }
   volumeSeries.setData(message.candles.map(candleToVolume));
   if (message.current) {
     candleSeries.update(message.current);
@@ -251,6 +261,9 @@ function applySnapshot(message) {
 function applyIndicators(message) {
   kSeries.setData(message.stoch_k);
   dSeries.setData(message.stoch_d);
+  if (message.ema) {
+    emaSeries.setData(message.ema);
+  }
   updateStochMeta(message.stoch_k, message.stoch_d);
   scrollToLatest();
 }
@@ -283,34 +296,26 @@ function addSignalToCharts(signal) {
 }
 
 function signalMarker(signal) {
-  switch (signal.kind) {
-    case 'bullish_divergence':
-      return {
-        time: signal.time,
-        position: 'belowBar',
-        color: '#5dd6ff',
-        shape: 'arrowUp',
-        text: 'Bull div',
-      };
-    case 'bearish_divergence':
-      return {
-        time: signal.time,
-        position: 'aboveBar',
-        color: '#ff6b6b',
-        shape: 'arrowDown',
-        text: 'Bear div',
-      };
-    case 'volume_spike':
-      return {
-        time: signal.time,
-        position: 'aboveBar',
-        color: '#ffb347',
-        shape: 'circle',
-        text: 'Vol spike',
-      };
-    default:
-      return null;
+  const side = signal.side || signalSide(signal.kind);
+  if (side === 'LONG') {
+    return {
+      time: signal.time,
+      position: 'belowBar',
+      color: '#5dd6ff',
+      shape: 'arrowUp',
+      text: signal.kind && signal.kind.includes('hidden') ? 'Long hid' : 'Long',
+    };
   }
+  if (side === 'SHORT') {
+    return {
+      time: signal.time,
+      position: 'aboveBar',
+      color: '#ff6b6b',
+      shape: 'arrowDown',
+      text: signal.kind && signal.kind.includes('hidden') ? 'Short hid' : 'Short',
+    };
+  }
+  return null;
 }
 
 function drawDivergenceLines(signal) {
@@ -356,8 +361,11 @@ function resetChartSignals() {
 
 function setSignalLog(signals) {
   logSignals = Array.isArray(signals) ? [...signals] : [];
-  logSignalKeys = new Set(logSignals.map(signalKey));
   sortSignalLog();
+  if (logSignals.length > maxSignalCards) {
+    logSignals = logSignals.slice(0, maxSignalCards);
+  }
+  logSignalKeys = new Set(logSignals.map(signalKey));
   renderSignalLog();
 }
 
@@ -399,7 +407,8 @@ function appendSignalCard(envelope) {
 
   const type = document.createElement('div');
   type.className = 'signal-type';
-  type.textContent = `${envelope.symbol} ${envelope.interval} · ${signal.kind.replace(/_/g, ' ')}`;
+  const side = signal.side || signalSide(signal.kind);
+  type.textContent = `${envelope.symbol} ${envelope.interval} · ${side} · ${signal.kind.replace(/_/g, ' ')}`;
 
   const meta = document.createElement('div');
   meta.className = 'signal-meta';
@@ -409,6 +418,13 @@ function appendSignalCard(envelope) {
   card.appendChild(type);
   card.appendChild(meta);
   signalList.appendChild(card);
+}
+
+function signalSide(kind) {
+  if (!kind) return 'UNKNOWN';
+  if (kind.includes('bullish')) return 'LONG';
+  if (kind.includes('bearish')) return 'SHORT';
+  return 'UNKNOWN';
 }
 
 function updateStochMeta(kData, dData) {
