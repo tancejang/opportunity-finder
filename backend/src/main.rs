@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use clap::Parser;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tower_http::cors::{Any, CorsLayer};
@@ -33,6 +34,7 @@ struct Config {
     params: ParamsConfig,
     notifications: Option<NotificationsConfig>,
     signal_history: Option<SignalHistoryConfig>,
+    signal_store: Option<SignalStoreConfig>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -65,6 +67,7 @@ struct ParamsConfig {
 struct IndicatorConfig {
     stochrsidivergence: StochRsiDivergenceConfig,
     ema: EmaConfig,
+    atr: AtrConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -81,6 +84,11 @@ struct StochRsiDivergenceConfig {
 
 #[derive(Debug, Deserialize, Clone)]
 struct EmaConfig {
+    length: usize,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct AtrConfig {
     length: usize,
 }
 
@@ -103,6 +111,11 @@ struct SignalHistoryConfig {
     max_global: usize,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct SignalStoreConfig {
+    path: String,
+}
+
 #[derive(Debug, Clone)]
 struct Candle {
     open_time: i64,
@@ -120,8 +133,10 @@ struct MarketState {
     stoch_k: Vec<Option<f64>>,
     stoch_d: Vec<Option<f64>>,
     ema: Vec<Option<f64>>,
+    atr: Vec<Option<f64>>,
     last_bullish_time: Option<i64>,
     last_bearish_time: Option<i64>,
+    last_volume_spike_time: Option<i64>,
     signals: Vec<UiSignal>,
 }
 
@@ -155,7 +170,7 @@ struct UiTick {
     ask: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiSignal {
     kind: String,
     side: String,
@@ -169,7 +184,7 @@ struct UiSignal {
     osc_line: Option<Vec<LinePoint>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiSignalEnvelope {
     symbol: String,
     interval: String,
@@ -182,7 +197,7 @@ struct PricePrecision {
     min_move: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LinePoint {
     time: i64,
     value: f64,
@@ -206,6 +221,7 @@ enum OutgoingMessage {
         stoch_k: Vec<IndicatorPoint>,
         stoch_d: Vec<IndicatorPoint>,
         ema: Vec<IndicatorPoint>,
+        atr: Vec<IndicatorPoint>,
         signals: Vec<UiSignal>,
         all_signals: Vec<UiSignalEnvelope>,
     },
@@ -224,6 +240,7 @@ enum OutgoingMessage {
         stoch_k: Vec<IndicatorPoint>,
         stoch_d: Vec<IndicatorPoint>,
         ema: Vec<IndicatorPoint>,
+        atr: Vec<IndicatorPoint>,
     },
     Signal {
         symbol: String,
@@ -293,6 +310,7 @@ struct AppState {
     broadcaster: broadcast::Sender<String>,
     indicator_config: Arc<StochRsiDivergenceConfig>,
     ema_config: Arc<EmaConfig>,
+    atr_config: Arc<AtrConfig>,
     symbols: Arc<Vec<String>>,
     intervals: Arc<Vec<String>>,
     default_symbol: Arc<String>,
@@ -302,6 +320,8 @@ struct AppState {
     notifications: Arc<NotificationsConfig>,
     signal_history: Arc<SignalHistoryConfig>,
     price_precision: Arc<HashMap<String, PricePrecision>>,
+    signal_store_path: Option<PathBuf>,
+    signal_store_lock: Arc<Mutex<()>>,
     http_client: Arc<reqwest::Client>,
 }
 
@@ -324,18 +344,30 @@ async fn main() -> anyhow::Result<()> {
         .collect::<HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let price_precision = match fetch_price_precisions(
-        &config.binance,
-        &resolved.stream_to_symbol,
-        &stream_symbols,
-    )
-    .await
-    {
-        Ok(map) => map,
-        Err(err) => {
-            warn!("Failed to fetch price precision: {err:?}");
-            default_price_precision_map(&resolved)
-        }
+    let price_precision =
+        match fetch_price_precisions(&config.binance, &resolved.stream_to_symbol, &stream_symbols)
+            .await
+        {
+            Ok(map) => map,
+            Err(err) => {
+                warn!("Failed to fetch price precision: {err:?}");
+                default_price_precision_map(&resolved)
+            }
+        };
+    let signal_history = config
+        .signal_history
+        .clone()
+        .unwrap_or_else(default_signal_history);
+    let signal_store_path = resolve_signal_store_path(&config_path, config.signal_store.as_ref());
+    let persisted_signals = match signal_store_path.as_deref() {
+        Some(path) => match load_signal_store(path) {
+            Ok(signals) => signals,
+            Err(err) => {
+                warn!("Failed to load signal store: {err:?}");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
     };
 
     let mut states = HashMap::new();
@@ -345,8 +377,7 @@ async fn main() -> anyhow::Result<()> {
             .get(symbol)
             .ok_or_else(|| anyhow::anyhow!("Missing stream symbol for {symbol}"))?;
         for interval in &resolved.intervals {
-            let mut backfill =
-                fetch_backfill(&config.binance, stream_symbol, interval).await?;
+            let mut backfill = fetch_backfill(&config.binance, stream_symbol, interval).await?;
             let current = backfill.pop();
             let mut state = MarketState {
                 candles: backfill,
@@ -354,14 +385,17 @@ async fn main() -> anyhow::Result<()> {
                 stoch_k: Vec::new(),
                 stoch_d: Vec::new(),
                 ema: Vec::new(),
+                atr: Vec::new(),
                 last_bullish_time: None,
                 last_bearish_time: None,
+                last_volume_spike_time: None,
                 signals: Vec::new(),
             };
             update_indicators(
                 &mut state,
                 &config.params.indicator.stochrsidivergence,
                 &config.params.indicator.ema,
+                &config.params.indicator.atr,
             );
             states.insert(
                 MarketKey {
@@ -373,16 +407,39 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    if !persisted_signals.is_empty() {
+        let mut missing = 0usize;
+        for envelope in persisted_signals {
+            let stream_symbol = resolved
+                .symbol_to_stream
+                .get(&envelope.symbol)
+                .cloned()
+                .unwrap_or_else(|| normalize_symbol(&envelope.symbol));
+            let key = MarketKey {
+                symbol: stream_symbol,
+                interval: envelope.interval.clone(),
+            };
+            if let Some(market) = states.get_mut(&key) {
+                market.signals.push(envelope.signal);
+            } else {
+                missing += 1;
+            }
+        }
+        for market in states.values_mut() {
+            initialize_signal_state(market, &signal_history);
+        }
+        if missing > 0 {
+            warn!("Loaded signals for {missing} unknown markets");
+        }
+    }
+
     let (broadcaster, _) = broadcast::channel(100);
-    let signal_history = config
-        .signal_history
-        .clone()
-        .unwrap_or_else(default_signal_history);
     let app_state = AppState {
         state: Arc::new(RwLock::new(states)),
         broadcaster: broadcaster.clone(),
         indicator_config: Arc::new(config.params.indicator.stochrsidivergence.clone()),
         ema_config: Arc::new(config.params.indicator.ema.clone()),
+        atr_config: Arc::new(config.params.indicator.atr.clone()),
         symbols: Arc::new(resolved.symbols.clone()),
         intervals: Arc::new(resolved.intervals.clone()),
         default_symbol: Arc::new(resolved.default_symbol.clone()),
@@ -396,6 +453,8 @@ async fn main() -> anyhow::Result<()> {
         })),
         signal_history: Arc::new(signal_history),
         price_precision: Arc::new(price_precision),
+        signal_store_path,
+        signal_store_lock: Arc::new(Mutex::new(())),
         http_client: Arc::new(reqwest::Client::new()),
     };
 
@@ -447,9 +506,9 @@ async fn main() -> anyhow::Result<()> {
             config.binance.tick_stream
         );
         let ticker_tx = event_tx.clone();
-        tokio::spawn(async move {
-            stream_book_ticker(book_ticker_url, ticker_tx, stream_symbol).await
-        });
+        tokio::spawn(
+            async move { stream_book_ticker(book_ticker_url, ticker_tx, stream_symbol).await },
+        );
     }
 
     while let Some(event) = event_rx.recv().await {
@@ -475,6 +534,40 @@ fn load_config(path: &Path) -> anyhow::Result<Config> {
     let contents = std::fs::read_to_string(path)?;
     let config = serde_json::from_str::<Config>(&contents)?;
     Ok(config)
+}
+
+fn resolve_signal_store_path(
+    config_path: &Path,
+    store: Option<&SignalStoreConfig>,
+) -> Option<PathBuf> {
+    let store = store?;
+    let raw = PathBuf::from(&store.path);
+    if raw.is_absolute() {
+        return Some(raw);
+    }
+    let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+    Some(base.join(raw))
+}
+
+fn load_signal_store(path: &Path) -> anyhow::Result<Vec<UiSignalEnvelope>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let file = std::fs::File::open(path)?;
+    let reader = std::io::BufReader::new(file);
+    let mut signals = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<UiSignalEnvelope>(trimmed) {
+            Ok(signal) => signals.push(signal),
+            Err(err) => warn!("Skipping invalid signal line: {err:?}"),
+        }
+    }
+    Ok(signals)
 }
 
 fn default_price_precision() -> PricePrecision {
@@ -704,11 +797,13 @@ async fn build_snapshot(
     let (stoch_k_series, stoch_d_series) =
         compute_stoch_series(&snapshot_candles, &state.indicator_config);
     let ema_series = compute_ema_series(&snapshot_candles, state.ema_config.length);
+    let atr_series = compute_atr_series(&snapshot_candles, state.atr_config.length);
     let candles = snapshot_candles.iter().map(to_ui_candle).collect();
     let current = market.current.as_ref().map(to_ui_candle);
     let stoch_k = build_indicator_points(&snapshot_candles, &stoch_k_series);
     let stoch_d = build_indicator_points(&snapshot_candles, &stoch_d_series);
     let ema = build_indicator_points(&snapshot_candles, &ema_series);
+    let atr = build_indicator_points(&snapshot_candles, &atr_series);
     let display_symbol = state
         .stream_to_symbol
         .get(&stream_symbol)
@@ -744,6 +839,7 @@ async fn build_snapshot(
         stoch_k,
         stoch_d,
         ema,
+        atr,
         signals: market.signals.clone(),
         all_signals,
     }))
@@ -760,10 +856,7 @@ fn to_ui_candle(candle: &Candle) -> UiCandle {
     }
 }
 
-fn build_indicator_points(
-    candles: &[Candle],
-    series: &[Option<f64>],
-) -> Vec<IndicatorPoint> {
+fn build_indicator_points(candles: &[Candle], series: &[Option<f64>]) -> Vec<IndicatorPoint> {
     candles
         .iter()
         .zip(series.iter())
@@ -778,6 +871,35 @@ fn build_indicator_points(
 
 fn signal_sort_time(signal: &UiSignal) -> i64 {
     signal.detected_time.unwrap_or(signal.time)
+}
+
+fn initialize_signal_state(market: &mut MarketState, history: &SignalHistoryConfig) {
+    if market.signals.is_empty() {
+        return;
+    }
+    market.signals.sort_by_key(signal_sort_time);
+    if history.max_per_market > 0 && market.signals.len() > history.max_per_market {
+        let drop_count = market.signals.len() - history.max_per_market;
+        market.signals.drain(0..drop_count);
+    }
+    market.last_bullish_time = market
+        .signals
+        .iter()
+        .filter(|signal| signal.side == "LONG")
+        .map(|signal| signal.time)
+        .max();
+    market.last_bearish_time = market
+        .signals
+        .iter()
+        .filter(|signal| signal.side == "SHORT")
+        .map(|signal| signal.time)
+        .max();
+    market.last_volume_spike_time = market
+        .signals
+        .iter()
+        .filter(|signal| signal.kind == "volume_spike")
+        .map(|signal| signal.time)
+        .max();
 }
 
 async fn send_json(socket: &mut WebSocket, msg: &OutgoingMessage) -> anyhow::Result<()> {
@@ -838,7 +960,10 @@ struct ExchangeSymbol {
 #[serde(tag = "filterType")]
 enum ExchangeFilter {
     #[serde(rename = "PRICE_FILTER")]
-    PriceFilter { #[serde(rename = "tickSize")] tick_size: String },
+    PriceFilter {
+        #[serde(rename = "tickSize")]
+        tick_size: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -867,8 +992,7 @@ async fn fetch_price_precisions(
             .get(&entry.symbol)
             .cloned()
             .unwrap_or_else(|| entry.symbol.clone());
-        let precision = parse_price_precision(&entry)
-            .unwrap_or_else(default_price_precision);
+        let precision = parse_price_precision(&entry).unwrap_or_else(default_price_precision);
         map.insert(display, precision);
     }
     for display in stream_to_symbol.values() {
@@ -893,7 +1017,10 @@ fn parse_price_precision(symbol: &ExchangeSymbol) -> Option<PricePrecision> {
     }
     let precision = precision?;
     let min_move = min_move.unwrap_or_else(|| 1.0 / 10_f64.powi(precision as i32));
-    Some(PricePrecision { precision, min_move })
+    Some(PricePrecision {
+        precision,
+        min_move,
+    })
 }
 
 fn precision_from_tick_size(tick_size: &str) -> Option<usize> {
@@ -924,12 +1051,7 @@ fn parse_f64(value: &serde_json::Value) -> Option<f64> {
     }
 }
 
-async fn stream_kline(
-    url: String,
-    sender: mpsc::Sender<Event>,
-    symbol: String,
-    interval: String,
-) {
+async fn stream_kline(url: String, sender: mpsc::Sender<Event>, symbol: String, interval: String) {
     stream_binance(url, sender, StreamKind::Kline { symbol, interval }).await
 }
 
@@ -982,8 +1104,7 @@ async fn stream_binance(url: String, sender: mpsc::Sender<Event>, kind: StreamKi
                                 }
                             }
                         }
-                        Ok(TungsteniteMessage::Ping(_))
-                        | Ok(TungsteniteMessage::Pong(_)) => {}
+                        Ok(TungsteniteMessage::Ping(_)) | Ok(TungsteniteMessage::Pong(_)) => {}
                         Ok(TungsteniteMessage::Close(_)) => break,
                         Ok(_) => {}
                         Err(err) => {
@@ -1048,15 +1169,14 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                         market,
                         &config.params.indicator.stochrsidivergence,
                         &config.params.indicator.ema,
+                        &config.params.indicator.atr,
                     );
-                    let signals = detect_signals(
-                        market,
-                        &config.params,
-                        state.signal_history.as_ref(),
-                    );
+                    let signals =
+                        detect_signals(market, &config.params, state.signal_history.as_ref());
                     let stoch_k = build_indicator_points(&market.candles, &market.stoch_k);
                     let stoch_d = build_indicator_points(&market.candles, &market.stoch_d);
                     let ema = build_indicator_points(&market.candles, &market.ema);
+                    let atr = build_indicator_points(&market.candles, &market.atr);
                     (
                         OutgoingMessage::Indicators {
                             symbol: display_symbol.clone(),
@@ -1064,17 +1184,21 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                             stoch_k,
                             stoch_d,
                             ema,
+                            atr,
                         },
                         signals,
                     )
                 };
 
-                broadcast_json(&state.broadcaster, OutgoingMessage::Kline {
-                    symbol: display_symbol.clone(),
-                    interval: interval.clone(),
-                    candle: to_ui_candle(&candle),
-                    is_final: true,
-                });
+                broadcast_json(
+                    &state.broadcaster,
+                    OutgoingMessage::Kline {
+                        symbol: display_symbol.clone(),
+                        interval: interval.clone(),
+                        candle: to_ui_candle(&candle),
+                        is_final: true,
+                    },
+                );
                 broadcast_json(&state.broadcaster, indicators_msg);
                 for signal in signals {
                     broadcast_json(
@@ -1085,7 +1209,7 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                             signal: signal.clone(),
                         },
                     );
-                    let notify_signal = signal;
+                    let notify_signal = signal.clone();
                     let notify_symbol = display_symbol.clone();
                     let notify_interval = interval.clone();
                     let notify_state = state.clone();
@@ -1101,6 +1225,24 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                             warn!("Notification failed: {err:?}");
                         }
                     });
+                    if state.signal_store_path.is_some() {
+                        let persist_state = state.clone();
+                        let persist_symbol = display_symbol.clone();
+                        let persist_interval = interval.clone();
+                        let persist_signal = signal;
+                        tokio::spawn(async move {
+                            if let Err(err) = persist_signal_to_store(
+                                &persist_state,
+                                persist_symbol,
+                                persist_interval,
+                                persist_signal,
+                            )
+                            .await
+                            {
+                                warn!("Signal store write failed: {err:?}");
+                            }
+                        });
+                    }
                 }
             } else {
                 {
@@ -1123,7 +1265,10 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                 );
             }
         }
-        Event::BookTicker { symbol, event: ticker } => {
+        Event::BookTicker {
+            symbol,
+            event: ticker,
+        } => {
             let display_symbol = state
                 .stream_to_symbol
                 .get(&symbol)
@@ -1159,13 +1304,13 @@ async fn send_notification(
     interval: String,
     signal: UiSignal,
 ) -> anyhow::Result<()> {
-    let body = format_signal_message(&symbol, &interval, &signal);
-    post_notification(state, body).await
+    let (title, body) = format_signal_message(&symbol, &interval, &signal);
+    post_notification(state, title, body).await
 }
 
 async fn send_startup_notification(state: &AppState) -> anyhow::Result<()> {
-    let body = format_startup_message(state);
-    post_notification(state, body).await
+    let (title, body) = format_startup_message(state);
+    post_notification(state, title, body).await
 }
 
 fn current_unix_timestamp() -> i64 {
@@ -1175,9 +1320,10 @@ fn current_unix_timestamp() -> i64 {
         .unwrap_or(0)
 }
 
-fn format_signal_message(symbol: &str, interval: &str, signal: &UiSignal) -> String {
+fn format_signal_message(symbol: &str, interval: &str, signal: &UiSignal) -> (String, String) {
     let time = signal.detected_time.unwrap_or(signal.time);
-    format!(
+    let title = format!("Signal {} {} {}", symbol, signal.side, signal.kind);
+    let body = format!(
         "Signal: {side} ({kind})\nMarket: {symbol} {interval}\nPrice: {price:.4}\nTime (unix): {time}",
         side = signal.side,
         kind = signal.kind,
@@ -1185,24 +1331,27 @@ fn format_signal_message(symbol: &str, interval: &str, signal: &UiSignal) -> Str
         interval = interval,
         price = signal.price,
         time = time
-    )
+    );
+    (title, body)
 }
 
-fn format_startup_message(state: &AppState) -> String {
+fn format_startup_message(state: &AppState) -> (String, String) {
     let symbols = state.symbols.join(", ");
     let intervals = state.intervals.join(", ");
     let time = current_unix_timestamp();
-    format!(
-        "Startup\nTime (unix): {time}\nSymbols: {symbols}\nIntervals: {intervals}\nDefault: {default_symbol} {default_interval}",
+    let title = format!("Startup");
+    let body = format!(
+        "Time (unix): {time}\nSymbols: {symbols}\nIntervals: {intervals}\nDefault: {default_symbol} {default_interval}",
         time = time,
         symbols = symbols,
         intervals = intervals,
         default_symbol = state.default_symbol,
         default_interval = state.default_interval
-    )
+    );
+    (title, body)
 }
 
-async fn post_notification(state: &AppState, body: String) -> anyhow::Result<()> {
+async fn post_notification(state: &AppState, title: String, body: String) -> anyhow::Result<()> {
     let enabled = state.notifications.enabled.unwrap_or(true);
     let topic = match state.notifications.ntfy_topic.as_ref() {
         Some(topic) if !topic.trim().is_empty() => topic.trim().to_string(),
@@ -1217,14 +1366,39 @@ async fn post_notification(state: &AppState, body: String) -> anyhow::Result<()>
         .as_deref()
         .unwrap_or("https://ntfy.sh")
         .trim_end_matches('/');
-    let url = format!("{}/{}", base_url, topic);
+    let url = format!("{}/{}/{}/{}", base_url, topic, title, body);
     state
         .http_client
-        .post(url)
-        .body(body)
+        .get(url)
         .send()
         .await?
-        .error_for_status()?;
+    .error_for_status()?;
+    Ok(())
+}
+
+async fn persist_signal_to_store(
+    state: &AppState,
+    symbol: String,
+    interval: String,
+    signal: UiSignal,
+) -> anyhow::Result<()> {
+    let path = match state.signal_store_path.as_ref() {
+        Some(path) => path,
+        None => return Ok(()),
+    };
+    let envelope = UiSignalEnvelope {
+        symbol,
+        interval,
+        signal,
+    };
+    let line = serde_json::to_string(&envelope)?;
+    let _guard = state.signal_store_lock.lock().await;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let payload = format!("{line}\n");
+    file.write_all(payload.as_bytes())?;
     Ok(())
 }
 
@@ -1232,11 +1406,13 @@ fn update_indicators(
     state: &mut MarketState,
     stoch_config: &StochRsiDivergenceConfig,
     ema_config: &EmaConfig,
+    atr_config: &AtrConfig,
 ) {
     let (k, d) = compute_stoch_series(&state.candles, stoch_config);
     state.stoch_k = k;
     state.stoch_d = d;
     state.ema = compute_ema_series(&state.candles, ema_config.length);
+    state.atr = compute_atr_series(&state.candles, atr_config.length);
 }
 
 fn compute_stoch_series(
@@ -1271,6 +1447,35 @@ fn compute_ema_series(candles: &[Candle], length: usize) -> Vec<Option<f64>> {
             }
             break;
         }
+    }
+    out
+}
+
+fn compute_atr_series(candles: &[Candle], length: usize) -> Vec<Option<f64>> {
+    let mut out = vec![None; candles.len()];
+    if length == 0 || candles.len() < length + 1 {
+        return out;
+    }
+    let mut tr_values = Vec::with_capacity(candles.len());
+    tr_values.push(candles[0].high - candles[0].low);
+    for i in 1..candles.len() {
+        let high = candles[i].high;
+        let low = candles[i].low;
+        let prev_close = candles[i - 1].close;
+        let tr = (high - low)
+            .max((high - prev_close).abs())
+            .max((low - prev_close).abs());
+        tr_values.push(tr);
+    }
+    let mut sum = 0.0;
+    for i in 0..length {
+        sum += tr_values[i];
+    }
+    let mut atr = sum / length as f64;
+    out[length - 1] = Some(atr);
+    for i in length..candles.len() {
+        atr = (atr * (length as f64 - 1.0) + tr_values[i]) / length as f64;
+        out[i] = Some(atr);
     }
     out
 }
@@ -1380,6 +1585,25 @@ fn detect_signals(
     let volume_spike = is_volume_spike(&state.candles, &params.volume_spike);
     let ema_confirm_bull = is_ema_confirmed(&state.candles, &state.ema, EmaDirection::Bullish);
     let ema_confirm_bear = is_ema_confirmed(&state.candles, &state.ema, EmaDirection::Bearish);
+    if volume_spike {
+        if let Some(last) = state.candles.last() {
+            let spike_time = last.open_time / 1000;
+            if state.last_volume_spike_time != Some(spike_time) {
+                let signal = UiSignal {
+                    kind: "volume_spike".to_string(),
+                    side: "VOLUME".to_string(),
+                    time: spike_time,
+                    detected_time: Some(detected_time),
+                    price: last.close,
+                    price_line: None,
+                    osc_line: None,
+                };
+                state.last_volume_spike_time = Some(spike_time);
+                state.signals.push(signal.clone());
+                signals.push(signal);
+            }
+        }
+    }
 
     for flavor in [DivergenceFlavor::Regular, DivergenceFlavor::Hidden] {
         if let Some(mut signal) = detect_divergence(
@@ -1389,8 +1613,7 @@ fn detect_signals(
             DivergenceKind::Bullish,
             flavor,
         ) {
-            if state.last_bullish_time != Some(signal.time) && (volume_spike || ema_confirm_bull)
-            {
+            if state.last_bullish_time != Some(signal.time) && (volume_spike || ema_confirm_bull) {
                 signal.kind = match flavor {
                     DivergenceFlavor::Regular => "bullish_confluence".to_string(),
                     DivergenceFlavor::Hidden => "bullish_hidden_confluence".to_string(),
@@ -1412,8 +1635,7 @@ fn detect_signals(
             DivergenceKind::Bearish,
             flavor,
         ) {
-            if state.last_bearish_time != Some(signal.time) && (volume_spike || ema_confirm_bear)
-            {
+            if state.last_bearish_time != Some(signal.time) && (volume_spike || ema_confirm_bear) {
                 signal.kind = match flavor {
                     DivergenceFlavor::Regular => "bearish_confluence".to_string(),
                     DivergenceFlavor::Hidden => "bearish_hidden_confluence".to_string(),
@@ -1560,7 +1782,10 @@ fn find_pivot_lows(prices: &[f64], lookback: usize) -> Vec<Pivot> {
             }
         }
         if is_low {
-            pivots.push(Pivot { index: i, value: price });
+            pivots.push(Pivot {
+                index: i,
+                value: price,
+            });
         }
     }
     pivots
@@ -1581,7 +1806,10 @@ fn find_pivot_highs(prices: &[f64], lookback: usize) -> Vec<Pivot> {
             }
         }
         if is_high {
-            pivots.push(Pivot { index: i, value: price });
+            pivots.push(Pivot {
+                index: i,
+                value: price,
+            });
         }
     }
     pivots
@@ -1666,11 +1894,7 @@ fn find_nearest_pivot(pivots: &[Pivot], index: usize, max_offset: usize) -> Opti
     best
 }
 
-fn last_pivot_pair(
-    pivots: &[Pivot],
-    min_bars: usize,
-    max_bars: usize,
-) -> Option<(Pivot, Pivot)> {
+fn last_pivot_pair(pivots: &[Pivot], min_bars: usize, max_bars: usize) -> Option<(Pivot, Pivot)> {
     if pivots.len() < 2 {
         return None;
     }

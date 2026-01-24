@@ -27,6 +27,9 @@
       },
       "ema": {
         "length": 12
+      },
+      "atr": {
+        "length": 14
       }
     },
     "volume_spike": {
@@ -36,8 +39,11 @@
   },
   "notifications": {
     "enabled": true,
-    "ntfy_base_url": "https://ntfy.sh",
-    "ntfy_topic": "GlhbWRvaW5naWp1c3Rob3BldGhhdHR"
+    "ntfy_base_url": "https://api.day.app",
+    "ntfy_topic": "uTXywMpg3Mgj3wztzFePRC"
+  },
+  "signal_store": {
+    "path": "signal-log.jsonl"
   },
   "signal_history": {
     "max_per_market": 200,

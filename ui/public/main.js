@@ -1,9 +1,11 @@
 const chartEl = document.getElementById('chart');
 const volumeEl = document.getElementById('volume-chart');
 const stochEl = document.getElementById('stoch-chart');
+const atrEl = document.getElementById('atr-chart');
 const statusChip = document.getElementById('status-chip');
 const signalList = document.getElementById('signal-list');
 const stochMeta = document.getElementById('stoch-meta');
+const atrMeta = document.getElementById('atr-meta');
 const symbolSelect = document.getElementById('symbol-select');
 const intervalSelect = document.getElementById('interval-select');
 const realtimeToggle = document.getElementById('realtime-toggle');
@@ -189,6 +191,30 @@ const stochChart = LightweightCharts.createChart(stochEl, {
   },
 });
 
+const atrChart = LightweightCharts.createChart(atrEl, {
+  layout: {
+    background: { type: 'solid', color: 'transparent' },
+    textColor: '#d8dcff',
+    fontFamily: 'IBM Plex Mono, monospace',
+  },
+  grid: {
+    vertLines: { color: 'rgba(255, 255, 255, 0.05)' },
+    horzLines: { color: 'rgba(255, 255, 255, 0.05)' },
+  },
+  rightPriceScale: {
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  timeScale: {
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    timeVisible: true,
+    secondsVisible: false,
+    tickMarkFormatter: formatTickTime,
+  },
+  localization: {
+    timeFormatter: formatTimeLabel,
+  },
+});
+
 const kSeries = stochChart.addLineSeries({
   color: '#5dd6ff',
   lineWidth: 2,
@@ -198,17 +224,30 @@ const dSeries = stochChart.addLineSeries({
   lineWidth: 2,
 });
 
+const atrSeries = atrChart.addLineSeries({
+  color: '#a0ff6b',
+  lineWidth: 2,
+  lastValueVisible: false,
+  priceLineVisible: false,
+});
+
 let markers = [];
 let syncing = false;
 let lockToRealtime = true;
 let socket = null;
 let currentSymbol = null;
 let currentInterval = null;
-const charts = [chart, stochChart];
+const charts = [chart, stochChart, atrChart];
 if (volumeChart) {
   charts.push(volumeChart);
 }
 const stochAnchorSeries = stochChart.addLineSeries({
+  color: 'rgba(0, 0, 0, 0)',
+  lineWidth: 1,
+  lastValueVisible: false,
+  priceLineVisible: false,
+});
+const atrAnchorSeries = atrChart.addLineSeries({
   color: 'rgba(0, 0, 0, 0)',
   lineWidth: 1,
   lastValueVisible: false,
@@ -350,7 +389,9 @@ function applySnapshot(message) {
     emaSeries.setData(message.ema);
   }
   volumeSeries.setData(message.candles.map(candleToVolume));
-  stochAnchorSeries.setData(buildAnchorData(message.candles, message.current));
+  const anchorData = buildAnchorData(message.candles, message.current);
+  stochAnchorSeries.setData(anchorData);
+  atrAnchorSeries.setData(anchorData);
   if (message.current) {
     candleSeries.update(message.current);
     volumeSeries.update(candleToVolume(message.current));
@@ -358,6 +399,10 @@ function applySnapshot(message) {
   kSeries.setData(message.stoch_k);
   dSeries.setData(message.stoch_d);
   updateStochMeta(message.stoch_k, message.stoch_d);
+  if (message.atr) {
+    atrSeries.setData(message.atr);
+  }
+  updateAtrMeta(message.atr);
   chart.timeScale().fitContent();
   const range = chart.timeScale().getVisibleLogicalRange();
   if (range) {
@@ -379,7 +424,11 @@ function applyIndicators(message) {
   if (message.ema) {
     emaSeries.setData(message.ema);
   }
+  if (message.atr) {
+    atrSeries.setData(message.atr);
+  }
   updateStochMeta(message.stoch_k, message.stoch_d);
+  updateAtrMeta(message.atr);
   scrollToLatest();
 }
 
@@ -387,6 +436,7 @@ function applyKline(message) {
   candleSeries.update(message.candle);
   volumeSeries.update(candleToVolume(message.candle));
   stochAnchorSeries.update({ time: message.candle.time, value: 50 });
+  atrAnchorSeries.update({ time: message.candle.time, value: 50 });
   scrollToLatest();
 }
 
@@ -413,6 +463,15 @@ function addSignalToCharts(signal) {
 
 function signalMarker(signal) {
   const side = signal.side || signalSide(signal.kind);
+  if (signal.kind === 'volume_spike' || side === 'VOLUME') {
+    return {
+      time: signal.time,
+      position: 'aboveBar',
+      color: '#ffd166',
+      shape: 'circle',
+      text: 'Vol',
+    };
+  }
   if (side === 'LONG') {
     return {
       time: signal.time,
@@ -545,6 +604,7 @@ function signalSide(kind) {
   if (!kind) return 'UNKNOWN';
   if (kind.includes('bullish')) return 'LONG';
   if (kind.includes('bearish')) return 'SHORT';
+  if (kind === 'volume_spike') return 'VOLUME';
   return 'UNKNOWN';
 }
 
@@ -557,6 +617,16 @@ function updateStochMeta(kData, dData) {
   const lastK = kData[kData.length - 1].value;
   const lastD = dData[dData.length - 1].value;
   stochMeta.textContent = `K ${lastK.toFixed(2)} | D ${lastD.toFixed(2)} - ${kData.length} pts`;
+}
+
+function updateAtrMeta(atrData) {
+  if (!atrMeta) return;
+  if (!atrData || atrData.length === 0) {
+    atrMeta.textContent = 'No ATR data yet';
+    return;
+  }
+  const last = atrData[atrData.length - 1].value;
+  atrMeta.textContent = `ATR ${last.toFixed(4)} - ${atrData.length} pts`;
 }
 
 function scrollToLatest() {
@@ -660,6 +730,7 @@ if (intervalSelect) {
 attachManualScrollHandler(chartEl);
 attachManualScrollHandler(volumeEl);
 attachManualScrollHandler(stochEl);
+attachManualScrollHandler(atrEl);
 
 window.addEventListener('resize', () => {
   chart.applyOptions({ width: chartEl.clientWidth, height: chartEl.clientHeight });
@@ -667,6 +738,7 @@ window.addEventListener('resize', () => {
     volumeChart.applyOptions({ width: volumeEl.clientWidth, height: volumeEl.clientHeight });
   }
   stochChart.applyOptions({ width: stochEl.clientWidth, height: stochEl.clientHeight });
+  atrChart.applyOptions({ width: atrEl.clientWidth, height: atrEl.clientHeight });
 });
 
 chart.applyOptions({ width: chartEl.clientWidth, height: chartEl.clientHeight });
@@ -674,4 +746,4 @@ if (volumeChart && volumeEl) {
   volumeChart.applyOptions({ width: volumeEl.clientWidth, height: volumeEl.clientHeight });
 }
 stochChart.applyOptions({ width: stochEl.clientWidth, height: stochEl.clientHeight });
-
+atrChart.applyOptions({ width: atrEl.clientWidth, height: atrEl.clientHeight });

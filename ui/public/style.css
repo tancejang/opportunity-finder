@@ -227,6 +227,10 @@ h1 {
   height: 220px;
 }
 
+.chart.atr {
+  height: 180px;
+}
+
 .signal-list {
   display: flex;
   flex-direction: column;
