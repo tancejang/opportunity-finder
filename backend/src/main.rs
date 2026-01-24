@@ -32,6 +32,7 @@ struct Config {
     server: ServerConfig,
     params: ParamsConfig,
     notifications: Option<NotificationsConfig>,
+    signal_history: Option<SignalHistoryConfig>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -75,6 +76,7 @@ struct StochRsiDivergenceConfig {
     pivot_lookback: usize,
     min_bars_between: usize,
     max_bars_between: usize,
+    max_bars_from_last: usize,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -93,6 +95,12 @@ struct NotificationsConfig {
     ntfy_topic: Option<String>,
     ntfy_base_url: Option<String>,
     enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct SignalHistoryConfig {
+    max_per_market: usize,
+    max_global: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +160,8 @@ struct UiSignal {
     kind: String,
     side: String,
     time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detected_time: Option<i64>,
     price: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     price_line: Option<Vec<LinePoint>>,
@@ -164,6 +174,12 @@ struct UiSignalEnvelope {
     symbol: String,
     interval: String,
     signal: UiSignal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PricePrecision {
+    precision: usize,
+    min_move: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -180,6 +196,7 @@ enum OutgoingMessage {
         intervals: Vec<String>,
         default_symbol: String,
         default_interval: String,
+        price_precision: HashMap<String, PricePrecision>,
     },
     Snapshot {
         symbol: String,
@@ -283,6 +300,8 @@ struct AppState {
     symbol_to_stream: Arc<HashMap<String, String>>,
     stream_to_symbol: Arc<HashMap<String, String>>,
     notifications: Arc<NotificationsConfig>,
+    signal_history: Arc<SignalHistoryConfig>,
+    price_precision: Arc<HashMap<String, PricePrecision>>,
     http_client: Arc<reqwest::Client>,
 }
 
@@ -297,6 +316,27 @@ async fn main() -> anyhow::Result<()> {
     let config = load_config(&config_path)?;
     info!("Using config: {}", config_path.display());
     let resolved = resolve_markets(&config.binance)?;
+    let stream_symbols = resolved
+        .symbols
+        .iter()
+        .filter_map(|symbol| resolved.symbol_to_stream.get(symbol))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let price_precision = match fetch_price_precisions(
+        &config.binance,
+        &resolved.stream_to_symbol,
+        &stream_symbols,
+    )
+    .await
+    {
+        Ok(map) => map,
+        Err(err) => {
+            warn!("Failed to fetch price precision: {err:?}");
+            default_price_precision_map(&resolved)
+        }
+    };
 
     let mut states = HashMap::new();
     for symbol in &resolved.symbols {
@@ -334,6 +374,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let (broadcaster, _) = broadcast::channel(100);
+    let signal_history = config
+        .signal_history
+        .clone()
+        .unwrap_or_else(default_signal_history);
     let app_state = AppState {
         state: Arc::new(RwLock::new(states)),
         broadcaster: broadcaster.clone(),
@@ -350,6 +394,8 @@ async fn main() -> anyhow::Result<()> {
             ntfy_base_url: None,
             enabled: None,
         })),
+        signal_history: Arc::new(signal_history),
+        price_precision: Arc::new(price_precision),
         http_client: Arc::new(reqwest::Client::new()),
     };
 
@@ -429,6 +475,28 @@ fn load_config(path: &Path) -> anyhow::Result<Config> {
     let contents = std::fs::read_to_string(path)?;
     let config = serde_json::from_str::<Config>(&contents)?;
     Ok(config)
+}
+
+fn default_price_precision() -> PricePrecision {
+    PricePrecision {
+        precision: 2,
+        min_move: 0.01,
+    }
+}
+
+fn default_price_precision_map(resolved: &ResolvedMarkets) -> HashMap<String, PricePrecision> {
+    let mut map = HashMap::new();
+    for symbol in &resolved.symbols {
+        map.insert(symbol.clone(), default_price_precision());
+    }
+    map
+}
+
+fn default_signal_history() -> SignalHistoryConfig {
+    SignalHistoryConfig {
+        max_per_market: 200,
+        max_global: 500,
+    }
 }
 
 fn normalize_symbol(symbol: &str) -> String {
@@ -539,6 +607,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         intervals: state.intervals.as_ref().clone(),
         default_symbol: state.default_symbol.as_ref().clone(),
         default_interval: state.default_interval.as_ref().clone(),
+        price_precision: state.price_precision.as_ref().clone(),
     };
     if send_json(&mut socket, &config_msg).await.is_err() {
         return;
@@ -661,10 +730,10 @@ async fn build_snapshot(
             });
         }
     }
-    all_signals.sort_by_key(|entry| entry.signal.time);
-    if all_signals.len() > 500 {
-        let drop_count = all_signals.len() - 500;
-        all_signals.drain(0..drop_count);
+    all_signals.sort_by(|a, b| signal_sort_time(&b.signal).cmp(&signal_sort_time(&a.signal)));
+    let max_global = state.signal_history.max_global;
+    if max_global > 0 && all_signals.len() > max_global {
+        all_signals.truncate(max_global);
     }
 
     Ok(Some(OutgoingMessage::Snapshot {
@@ -707,6 +776,10 @@ fn build_indicator_points(
         .collect()
 }
 
+fn signal_sort_time(signal: &UiSignal) -> i64 {
+    signal.detected_time.unwrap_or(signal.time)
+}
+
 async fn send_json(socket: &mut WebSocket, msg: &OutgoingMessage) -> anyhow::Result<()> {
     let json = serde_json::to_string(msg)?;
     socket.send(AxumMessage::Text(json)).await?;
@@ -746,6 +819,101 @@ async fn fetch_backfill(
     }
     info!("Fetched {} candles", candles.len());
     Ok(candles)
+}
+
+#[derive(Debug, Deserialize)]
+struct ExchangeInfo {
+    symbols: Vec<ExchangeSymbol>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExchangeSymbol {
+    symbol: String,
+    #[serde(rename = "pricePrecision")]
+    price_precision: Option<usize>,
+    filters: Vec<ExchangeFilter>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "filterType")]
+enum ExchangeFilter {
+    #[serde(rename = "PRICE_FILTER")]
+    PriceFilter { #[serde(rename = "tickSize")] tick_size: String },
+    #[serde(other)]
+    Other,
+}
+
+async fn fetch_price_precisions(
+    config: &BinanceConfig,
+    stream_to_symbol: &HashMap<String, String>,
+    stream_symbols: &[String],
+) -> anyhow::Result<HashMap<String, PricePrecision>> {
+    if stream_symbols.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let symbols_json = serde_json::to_string(stream_symbols)?;
+    let url = format!("{}/fapi/v1/exchangeInfo", config.rest_base_url);
+    let client = reqwest::Client::new();
+    let response = client
+        .get(&url)
+        .query(&[("symbols", symbols_json)])
+        .send()
+        .await?
+        .error_for_status()?;
+    let info: ExchangeInfo = response.json().await?;
+    let mut map = HashMap::new();
+    for entry in info.symbols {
+        let display = stream_to_symbol
+            .get(&entry.symbol)
+            .cloned()
+            .unwrap_or_else(|| entry.symbol.clone());
+        let precision = parse_price_precision(&entry)
+            .unwrap_or_else(default_price_precision);
+        map.insert(display, precision);
+    }
+    for display in stream_to_symbol.values() {
+        map.entry(display.clone())
+            .or_insert_with(default_price_precision);
+    }
+    Ok(map)
+}
+
+fn parse_price_precision(symbol: &ExchangeSymbol) -> Option<PricePrecision> {
+    let mut precision = symbol.price_precision;
+    let mut min_move = None;
+    for filter in &symbol.filters {
+        if let ExchangeFilter::PriceFilter { tick_size } = filter {
+            if let Some(parsed) = precision_from_tick_size(tick_size) {
+                precision = Some(parsed);
+            }
+            if let Ok(value) = tick_size.parse::<f64>() {
+                min_move = Some(value);
+            }
+        }
+    }
+    let precision = precision?;
+    let min_move = min_move.unwrap_or_else(|| 1.0 / 10_f64.powi(precision as i32));
+    Some(PricePrecision { precision, min_move })
+}
+
+fn precision_from_tick_size(tick_size: &str) -> Option<usize> {
+    let mut trimmed = tick_size.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('.') {
+        while trimmed.ends_with('0') {
+            trimmed.pop();
+        }
+        if trimmed.ends_with('.') {
+            trimmed.pop();
+        }
+    }
+    let decimals = match trimmed.split_once('.') {
+        Some((_, frac)) => frac.len(),
+        None => 0,
+    };
+    Some(decimals)
 }
 
 fn parse_f64(value: &serde_json::Value) -> Option<f64> {
@@ -884,6 +1052,7 @@ async fn handle_event(event: Event, config: &Config, state: &AppState) {
                     let signals = detect_signals(
                         market,
                         &config.params,
+                        state.signal_history.as_ref(),
                     );
                     let stoch_k = build_indicator_points(&market.candles, &market.stoch_k);
                     let stoch_d = build_indicator_points(&market.candles, &market.stoch_d);
@@ -1007,6 +1176,7 @@ fn current_unix_timestamp() -> i64 {
 }
 
 fn format_signal_message(symbol: &str, interval: &str, signal: &UiSignal) -> String {
+    let time = signal.detected_time.unwrap_or(signal.time);
     format!(
         "Signal: {side} ({kind})\nMarket: {symbol} {interval}\nPrice: {price:.4}\nTime (unix): {time}",
         side = signal.side,
@@ -1014,7 +1184,7 @@ fn format_signal_message(symbol: &str, interval: &str, signal: &UiSignal) -> Str
         symbol = symbol,
         interval = interval,
         price = signal.price,
-        time = signal.time
+        time = time
     )
 }
 
@@ -1196,8 +1366,13 @@ fn sma(series: &[Option<f64>], length: usize) -> Vec<Option<f64>> {
     out
 }
 
-fn detect_signals(state: &mut MarketState, params: &ParamsConfig) -> Vec<UiSignal> {
+fn detect_signals(
+    state: &mut MarketState,
+    params: &ParamsConfig,
+    history: &SignalHistoryConfig,
+) -> Vec<UiSignal> {
     let mut signals = Vec::new();
+    let detected_time = current_unix_timestamp();
     if state.candles.is_empty() {
         return signals;
     }
@@ -1214,12 +1389,14 @@ fn detect_signals(state: &mut MarketState, params: &ParamsConfig) -> Vec<UiSigna
             DivergenceKind::Bullish,
             flavor,
         ) {
-            if state.last_bullish_time != Some(signal.time) && (volume_spike || ema_confirm_bull) {
+            if state.last_bullish_time != Some(signal.time) && (volume_spike || ema_confirm_bull)
+            {
                 signal.kind = match flavor {
                     DivergenceFlavor::Regular => "bullish_confluence".to_string(),
                     DivergenceFlavor::Hidden => "bullish_hidden_confluence".to_string(),
                 };
                 signal.side = "LONG".to_string();
+                signal.detected_time = Some(detected_time);
                 state.last_bullish_time = Some(signal.time);
                 state.signals.push(signal.clone());
                 signals.push(signal);
@@ -1235,12 +1412,14 @@ fn detect_signals(state: &mut MarketState, params: &ParamsConfig) -> Vec<UiSigna
             DivergenceKind::Bearish,
             flavor,
         ) {
-            if state.last_bearish_time != Some(signal.time) && (volume_spike || ema_confirm_bear) {
+            if state.last_bearish_time != Some(signal.time) && (volume_spike || ema_confirm_bear)
+            {
                 signal.kind = match flavor {
                     DivergenceFlavor::Regular => "bearish_confluence".to_string(),
                     DivergenceFlavor::Hidden => "bearish_hidden_confluence".to_string(),
                 };
                 signal.side = "SHORT".to_string();
+                signal.detected_time = Some(detected_time);
                 state.last_bearish_time = Some(signal.time);
                 state.signals.push(signal.clone());
                 signals.push(signal);
@@ -1248,8 +1427,8 @@ fn detect_signals(state: &mut MarketState, params: &ParamsConfig) -> Vec<UiSigna
         }
     }
 
-    if state.signals.len() > 200 {
-        let drop_count = state.signals.len() - 200;
+    if history.max_per_market > 0 && state.signals.len() > history.max_per_market {
+        let drop_count = state.signals.len() - history.max_per_market;
         state.signals.drain(0..drop_count);
     }
 
@@ -1295,7 +1474,8 @@ fn detect_divergence(
         config.max_bars_between,
     )?;
     let last_index = candles.len().saturating_sub(1);
-    if last_index.saturating_sub(p2.index) > config.pivot_lookback {
+    let last_confirmed_index = last_index.saturating_sub(config.pivot_lookback);
+    if last_confirmed_index.saturating_sub(p2.index) > config.max_bars_from_last {
         return None;
     }
 
@@ -1338,6 +1518,7 @@ fn detect_divergence(
             kind: kind_str.to_string(),
             side: side.to_string(),
             time: candle2.open_time / 1000,
+            detected_time: None,
             price: candle2.close,
             price_line: Some(vec![
                 LinePoint {

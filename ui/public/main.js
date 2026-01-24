@@ -11,6 +11,75 @@ const realtimeToggle = document.getElementById('realtime-toggle');
 const wsParam = new URLSearchParams(window.location.search).get('ws');
 const wsUrl = wsParam || 'ws://127.0.0.1:8080/ws';
 
+function timeToDate(time) {
+  if (typeof time === 'number') {
+    return new Date(time * 1000);
+  }
+  if (time && typeof time === 'object' && time.year) {
+    return new Date(Date.UTC(time.year, time.month - 1, time.day));
+  }
+  return new Date(0);
+}
+
+function formatTimeLabel(time) {
+  const date = timeToDate(time);
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatTickTime(time) {
+  const date = timeToDate(time);
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+const symbolPrecisions = new Map();
+
+function setPrecisionMap(precisionMap) {
+  symbolPrecisions.clear();
+  if (!precisionMap || typeof precisionMap !== 'object') return;
+  Object.entries(precisionMap).forEach(([symbol, info]) => {
+    if (!info) return;
+    const precision = Number(info.precision);
+    const minMove = Number(info.min_move);
+    if (!Number.isFinite(precision)) return;
+    symbolPrecisions.set(symbol, {
+      precision,
+      minMove: Number.isFinite(minMove) && minMove > 0 ? minMove : 1 / Math.pow(10, precision),
+    });
+  });
+}
+
+function getSymbolPrecision(symbol) {
+  if (!symbol) return null;
+  return symbolPrecisions.get(symbol) || null;
+}
+
+function applyPriceFormatForSymbol(symbol) {
+  const info = getSymbolPrecision(symbol);
+  if (!info) return;
+  candleSeries.applyOptions({
+    priceFormat: { type: 'price', precision: info.precision, minMove: info.minMove },
+  });
+  emaSeries.applyOptions({
+    priceFormat: { type: 'price', precision: info.precision, minMove: info.minMove },
+  });
+}
+
+function formatPriceForSymbol(symbol, value) {
+  const info = getSymbolPrecision(symbol);
+  const precision = info ? info.precision : 2;
+  return Number(value).toFixed(precision);
+}
+
 const chart = LightweightCharts.createChart(chartEl, {
   layout: {
     background: { type: 'solid', color: 'transparent' },
@@ -26,6 +95,12 @@ const chart = LightweightCharts.createChart(chartEl, {
   },
   timeScale: {
     borderColor: 'rgba(255, 255, 255, 0.08)',
+    timeVisible: true,
+    secondsVisible: false,
+    tickMarkFormatter: formatTickTime,
+  },
+  localization: {
+    timeFormatter: formatTimeLabel,
   },
 });
 
@@ -63,6 +138,12 @@ if (volumeEl) {
     },
     timeScale: {
       borderColor: 'rgba(255, 255, 255, 0.08)',
+      timeVisible: true,
+      secondsVisible: false,
+      tickMarkFormatter: formatTickTime,
+    },
+    localization: {
+      timeFormatter: formatTimeLabel,
     },
   });
 
@@ -99,6 +180,12 @@ const stochChart = LightweightCharts.createChart(stochEl, {
   },
   timeScale: {
     borderColor: 'rgba(255, 255, 255, 0.08)',
+    timeVisible: true,
+    secondsVisible: false,
+    tickMarkFormatter: formatTickTime,
+  },
+  localization: {
+    timeFormatter: formatTimeLabel,
   },
 });
 
@@ -121,6 +208,12 @@ const charts = [chart, stochChart];
 if (volumeChart) {
   charts.push(volumeChart);
 }
+const stochAnchorSeries = stochChart.addLineSeries({
+  color: 'rgba(0, 0, 0, 0)',
+  lineWidth: 1,
+  lastValueVisible: false,
+  priceLineVisible: false,
+});
 const divergenceLines = {
   price: [],
   stoch: [],
@@ -130,20 +223,20 @@ const maxSignalCards = 200;
 let logSignals = [];
 let logSignalKeys = new Set();
 
-function syncRange(sourceChart, range) {
+function syncLogicalRange(sourceChart, range) {
   if (syncing || !range) return;
   syncing = true;
   charts.forEach((target) => {
     if (target !== sourceChart) {
-      target.timeScale().setVisibleRange(range);
+      target.timeScale().setVisibleLogicalRange(range);
     }
   });
   syncing = false;
 }
 
 charts.forEach((target) => {
-  target.timeScale().subscribeVisibleTimeRangeChange((range) => {
-    syncRange(target, range);
+  target.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+    syncLogicalRange(target, range);
   });
 });
 
@@ -187,6 +280,9 @@ function applyConfig(message) {
   if (intervalSelect && Array.isArray(message.intervals)) {
     setSelectOptions(intervalSelect, message.intervals);
   }
+  if (message.price_precision) {
+    setPrecisionMap(message.price_precision);
+  }
 
   currentSymbol =
     currentSymbol && message.symbols && message.symbols.includes(currentSymbol)
@@ -203,6 +299,7 @@ function applyConfig(message) {
   if (intervalSelect && currentInterval) {
     intervalSelect.value = currentInterval;
   }
+  applyPriceFormatForSymbol(currentSymbol);
 
   requestSnapshot(currentSymbol, currentInterval);
 }
@@ -219,6 +316,22 @@ function candleToVolume(candle) {
   };
 }
 
+function buildAnchorData(candles, current) {
+  const data = [];
+  if (Array.isArray(candles)) {
+    candles.forEach((candle) => {
+      data.push({ time: candle.time, value: 50 });
+    });
+  }
+  if (current) {
+    const last = data[data.length - 1];
+    if (!last || last.time !== current.time) {
+      data.push({ time: current.time, value: 50 });
+    }
+  }
+  return data;
+}
+
 function applySnapshot(message) {
   resetChartSignals();
   if (message.symbol && message.interval) {
@@ -232,10 +345,12 @@ function applySnapshot(message) {
     intervalSelect.value = currentInterval;
   }
   candleSeries.setData(message.candles);
+  applyPriceFormatForSymbol(currentSymbol);
   if (message.ema) {
     emaSeries.setData(message.ema);
   }
   volumeSeries.setData(message.candles.map(candleToVolume));
+  stochAnchorSeries.setData(buildAnchorData(message.candles, message.current));
   if (message.current) {
     candleSeries.update(message.current);
     volumeSeries.update(candleToVolume(message.current));
@@ -244,10 +359,10 @@ function applySnapshot(message) {
   dSeries.setData(message.stoch_d);
   updateStochMeta(message.stoch_k, message.stoch_d);
   chart.timeScale().fitContent();
-  if (volumeChart) {
-    volumeChart.timeScale().fitContent();
+  const range = chart.timeScale().getVisibleLogicalRange();
+  if (range) {
+    syncLogicalRange(chart, range);
   }
-  stochChart.timeScale().fitContent();
   if (message.signals && message.signals.length) {
     message.signals.forEach((signal) => addSignalToCharts(signal));
   }
@@ -271,6 +386,7 @@ function applyIndicators(message) {
 function applyKline(message) {
   candleSeries.update(message.candle);
   volumeSeries.update(candleToVolume(message.candle));
+  stochAnchorSeries.update({ time: message.candle.time, value: 50 });
   scrollToLatest();
 }
 
@@ -385,7 +501,7 @@ function upsertSignalLog(envelope) {
 }
 
 function sortSignalLog() {
-  logSignals.sort((a, b) => b.signal.time - a.signal.time);
+  logSignals.sort((a, b) => signalLogTime(b.signal) - signalLogTime(a.signal));
 }
 
 function renderSignalLog() {
@@ -412,12 +528,17 @@ function appendSignalCard(envelope) {
 
   const meta = document.createElement('div');
   meta.className = 'signal-meta';
-  const time = new Date(signal.time * 1000).toLocaleString();
-  meta.innerHTML = `<span>${time}</span><strong>${signal.price.toFixed(2)}</strong>`;
+  const time = new Date(signalLogTime(signal) * 1000).toLocaleString();
+  meta.innerHTML = `<span>${time}</span><strong>${formatPriceForSymbol(envelope.symbol, signal.price)}</strong>`;
 
   card.appendChild(type);
   card.appendChild(meta);
   signalList.appendChild(card);
+}
+
+function signalLogTime(signal) {
+  if (!signal) return 0;
+  return signal.detected_time ?? signal.time;
 }
 
 function signalSide(kind) {
@@ -441,10 +562,10 @@ function updateStochMeta(kData, dData) {
 function scrollToLatest() {
   if (!lockToRealtime) return;
   chart.timeScale().scrollToRealTime();
-  if (volumeChart) {
-    volumeChart.timeScale().scrollToRealTime();
+  const range = chart.timeScale().getVisibleLogicalRange();
+  if (range) {
+    syncLogicalRange(chart, range);
   }
-  stochChart.timeScale().scrollToRealTime();
 }
 
 function setRealtimeLock(enabled) {
@@ -524,6 +645,7 @@ if (realtimeToggle) {
 if (symbolSelect) {
   symbolSelect.addEventListener('change', () => {
     currentSymbol = symbolSelect.value;
+    applyPriceFormatForSymbol(currentSymbol);
     requestSnapshot(currentSymbol, currentInterval);
   });
 }
