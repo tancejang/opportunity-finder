@@ -9,6 +9,7 @@ const atrMeta = document.getElementById('atr-meta');
 const symbolSelect = document.getElementById('symbol-select');
 const intervalSelect = document.getElementById('interval-select');
 const realtimeToggle = document.getElementById('realtime-toggle');
+const signalToggle = document.getElementById('signal-toggle');
 
 const wsParam = new URLSearchParams(window.location.search).get('ws');
 const wsUrl = wsParam || 'ws://127.0.0.1:8080/ws';
@@ -234,6 +235,7 @@ const atrSeries = atrChart.addLineSeries({
 let markers = [];
 let syncing = false;
 let lockToRealtime = true;
+let showSignals = true;
 let socket = null;
 let currentSymbol = null;
 let currentInterval = null;
@@ -373,6 +375,7 @@ function buildAnchorData(candles, current) {
 
 function applySnapshot(message) {
   resetChartSignals();
+  setSignalVisibility(showSignals);
   if (message.symbol && message.interval) {
     currentSymbol = message.symbol;
     currentInterval = message.interval;
@@ -448,6 +451,7 @@ function handleSignalEnvelope(envelope) {
 }
 
 function addSignalToCharts(signal) {
+  if (!showSignals) return;
   const marker = signalMarker(signal);
   if (marker) {
     markers.push(marker);
@@ -528,10 +532,31 @@ function drawDivergenceLines(signal) {
 function resetChartSignals() {
   markers = [];
   candleSeries.setMarkers([]);
+  if (divergenceLines.price.length) {
+    divergenceLines.price.forEach((series) => series.setData([]));
+  }
+  if (divergenceLines.stoch.length) {
+    divergenceLines.stoch.forEach((series) => series.setData([]));
+  }
   divergenceLines.price.forEach((series) => chart.removeSeries(series));
   divergenceLines.stoch.forEach((series) => stochChart.removeSeries(series));
   divergenceLines.price = [];
   divergenceLines.stoch = [];
+}
+
+function setSignalVisibility(enabled) {
+  showSignals = enabled;
+  if (signalToggle) {
+    signalToggle.textContent = `Signals: ${enabled ? 'On' : 'Off'}`;
+    signalToggle.classList.toggle('off', !enabled);
+  }
+  if (!enabled) {
+    candleSeries.setMarkers([]);
+    divergenceLines.price.forEach((series) => series.setData([]));
+    divergenceLines.stoch.forEach((series) => series.setData([]));
+    return;
+  }
+  candleSeries.setMarkers(markers);
 }
 
 function setSignalLog(signals) {
@@ -710,6 +735,13 @@ if (realtimeToggle) {
     setRealtimeLock(!lockToRealtime);
   });
   setRealtimeLock(true);
+}
+
+if (signalToggle) {
+  signalToggle.addEventListener('click', () => {
+    setSignalVisibility(!showSignals);
+  });
+  setSignalVisibility(true);
 }
 
 if (symbolSelect) {

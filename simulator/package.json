@@ -1,0 +1,9 @@
+{
+  "name": "opportunity-finder-simulator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "simulate": "node simulate.js --config config.json"
+  }
+}

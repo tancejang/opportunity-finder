@@ -1,0 +1,25 @@
+{
+  "signal_log_path": "../signal-log.jsonl",
+  "output_path": "simulation-output.json",
+  "rest_base_url": "https://fapi.binance.com",
+  "symbols": [],
+  "intervals": ["15m", "30m", "1h", "4h", "1d"],
+  "starting_equity": 100,
+  "risk_per_trade_pct": 0.01,
+  "leverage": 25,
+  "maker_fee_rate": 0.0002,                                                                                                                                                                       
+  "maintenance_margin_rate": 0.005,
+  "max_open_trades": 20,
+  "max_hold_bars": 200,
+  "atr_length": 14,
+  "sl_atr_multiplier": 2,
+  "risk_reward": [1, 2],
+  "tp_splits": [0.7, 0.3],
+  "entry_spread_bps": 0,
+  "entry_timing": "signal_close",
+  "signal_kind_filters": ["confluence"],
+  "funding": {
+    "enabled": true
+  },
+  "source": "opportunity-trading"
+}
