@@ -1585,7 +1585,7 @@ fn detect_signals(
     let volume_spike = is_volume_spike(&state.candles, &params.volume_spike);
     let ema_confirm_bull = is_ema_confirmed(&state.candles, &state.ema, EmaDirection::Bullish);
     let ema_confirm_bear = is_ema_confirmed(&state.candles, &state.ema, EmaDirection::Bearish);
-    if volume_spike {
+    if volume_spike && false {
         if let Some(last) = state.candles.last() {
             let spike_time = last.open_time / 1000;
             if state.last_volume_spike_time != Some(spike_time) {
