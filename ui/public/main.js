@@ -233,6 +233,7 @@ const atrSeries = atrChart.addLineSeries({
 });
 
 let markers = [];
+let stochMarkers = [];
 let syncing = false;
 let lockToRealtime = true;
 let showSignals = true;
@@ -460,6 +461,14 @@ function addSignalToCharts(signal) {
     }
     candleSeries.setMarkers(markers);
   }
+  const stochMarker = stochSignalMarker(signal);
+  if (stochMarker) {
+    stochMarkers.push(stochMarker);
+    if (stochMarkers.length > 200) {
+      stochMarkers = stochMarkers.slice(stochMarkers.length - 200);
+    }
+    kSeries.setMarkers(stochMarkers);
+  }
   if (signal.price_line && signal.osc_line) {
     drawDivergenceLines(signal);
   }
@@ -467,6 +476,9 @@ function addSignalToCharts(signal) {
 
 function signalMarker(signal) {
   const side = signal.side || signalSide(signal.kind);
+  if (signal.kind && signal.kind.startsWith('stoch_kd_')) {
+    return null;
+  }
   if (signal.kind === 'volume_spike' || side === 'VOLUME') {
     return {
       time: signal.time,
@@ -492,6 +504,30 @@ function signalMarker(signal) {
       color: '#ff6b6b',
       shape: 'arrowDown',
       text: signal.kind && signal.kind.includes('hidden') ? 'Short hid' : 'Short',
+    };
+  }
+  return null;
+}
+
+function stochSignalMarker(signal) {
+  if (!signal.kind || !signal.kind.startsWith('stoch_kd_')) return null;
+  const side = signal.side || signalSide(signal.kind);
+  if (side === 'LONG') {
+    return {
+      time: signal.time,
+      position: 'belowBar',
+      color: '#5dd6ff',
+      shape: 'circle',
+      text: 'KD',
+    };
+  }
+  if (side === 'SHORT') {
+    return {
+      time: signal.time,
+      position: 'aboveBar',
+      color: '#ff6b6b',
+      shape: 'circle',
+      text: 'KD',
     };
   }
   return null;
@@ -531,7 +567,9 @@ function drawDivergenceLines(signal) {
 
 function resetChartSignals() {
   markers = [];
+  stochMarkers = [];
   candleSeries.setMarkers([]);
+  kSeries.setMarkers([]);
   if (divergenceLines.price.length) {
     divergenceLines.price.forEach((series) => series.setData([]));
   }
@@ -552,11 +590,13 @@ function setSignalVisibility(enabled) {
   }
   if (!enabled) {
     candleSeries.setMarkers([]);
+    kSeries.setMarkers([]);
     divergenceLines.price.forEach((series) => series.setData([]));
     divergenceLines.stoch.forEach((series) => series.setData([]));
     return;
   }
   candleSeries.setMarkers(markers);
+  kSeries.setMarkers(stochMarkers);
 }
 
 function setSignalLog(signals) {

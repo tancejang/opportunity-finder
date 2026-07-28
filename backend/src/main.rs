@@ -66,6 +66,8 @@ struct ParamsConfig {
 #[derive(Debug, Deserialize, Clone)]
 struct IndicatorConfig {
     stochrsidivergence: StochRsiDivergenceConfig,
+    #[serde(default)]
+    stoch_kd_crossover: StochKdCrossoverConfig,
     ema: EmaConfig,
     atr: AtrConfig,
 }
@@ -80,6 +82,23 @@ struct StochRsiDivergenceConfig {
     min_bars_between: usize,
     max_bars_between: usize,
     max_bars_from_last: usize,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct StochKdCrossoverConfig {
+    enabled: bool,
+    overbought: f64,
+    oversold: f64,
+}
+
+impl Default for StochKdCrossoverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            overbought: 80.0,
+            oversold: 40.0,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -137,6 +156,8 @@ struct MarketState {
     last_bullish_time: Option<i64>,
     last_bearish_time: Option<i64>,
     last_volume_spike_time: Option<i64>,
+    last_stoch_cross_bullish_time: Option<i64>,
+    last_stoch_cross_bearish_time: Option<i64>,
     signals: Vec<UiSignal>,
 }
 
@@ -389,6 +410,8 @@ async fn main() -> anyhow::Result<()> {
                 last_bullish_time: None,
                 last_bearish_time: None,
                 last_volume_spike_time: None,
+                last_stoch_cross_bullish_time: None,
+                last_stoch_cross_bearish_time: None,
                 signals: Vec::new(),
             };
             update_indicators(
@@ -898,6 +921,22 @@ fn initialize_signal_state(market: &mut MarketState, history: &SignalHistoryConf
         .signals
         .iter()
         .filter(|signal| signal.kind == "volume_spike")
+        .map(|signal| signal.time)
+        .max();
+    market.last_stoch_cross_bullish_time = market
+        .signals
+        .iter()
+        .filter(|signal| {
+            signal.side == "LONG" && signal.kind == "stoch_kd_bullish_cross_oversold"
+        })
+        .map(|signal| signal.time)
+        .max();
+    market.last_stoch_cross_bearish_time = market
+        .signals
+        .iter()
+        .filter(|signal| {
+            signal.side == "SHORT" && signal.kind == "stoch_kd_bearish_cross_overbought"
+        })
         .map(|signal| signal.time)
         .max();
 }
@@ -1605,6 +1644,29 @@ fn detect_signals(
         }
     }
 
+    if let Some(mut signal) = detect_stoch_kd_crossover(
+        &state.candles,
+        &state.stoch_k,
+        &state.stoch_d,
+        &params.indicator.stoch_kd_crossover,
+    ) {
+        if signal.side == "LONG" {
+            if state.last_stoch_cross_bullish_time != Some(signal.time) {
+                signal.detected_time = Some(detected_time);
+                state.last_stoch_cross_bullish_time = Some(signal.time);
+                state.signals.push(signal.clone());
+                signals.push(signal);
+            }
+        } else if signal.side == "SHORT"
+            && state.last_stoch_cross_bearish_time != Some(signal.time)
+        {
+            signal.detected_time = Some(detected_time);
+            state.last_stoch_cross_bearish_time = Some(signal.time);
+            state.signals.push(signal.clone());
+            signals.push(signal);
+        }
+    }
+
     for flavor in [DivergenceFlavor::Regular, DivergenceFlavor::Hidden] {
         if let Some(mut signal) = detect_divergence(
             &state.candles,
@@ -1655,6 +1717,78 @@ fn detect_signals(
     }
 
     signals
+}
+
+fn detect_stoch_kd_crossover(
+    candles: &[Candle],
+    stoch_k: &[Option<f64>],
+    stoch_d: &[Option<f64>],
+    config: &StochKdCrossoverConfig,
+) -> Option<UiSignal> {
+    if !config.enabled || candles.len() < 2 {
+        return None;
+    }
+    if stoch_k.len() < 2 || stoch_d.len() < 2 || stoch_k.len() != stoch_d.len() {
+        return None;
+    }
+    if config.oversold >= config.overbought {
+        return None;
+    }
+
+    let last_index = candles.len().saturating_sub(1);
+    let prev_index = last_index.saturating_sub(1);
+    let prev_k = stoch_k.get(prev_index).and_then(|v| *v)?;
+    let prev_d = stoch_d.get(prev_index).and_then(|v| *v)?;
+    let curr_k = stoch_k.get(last_index).and_then(|v| *v)?;
+    let curr_d = stoch_d.get(last_index).and_then(|v| *v)?;
+    let zone_value = (curr_k + curr_d) / 2.0;
+
+    let bullish_cross = prev_k <= prev_d && curr_k > curr_d && zone_value <= config.oversold;
+    let bearish_cross = prev_k >= prev_d && curr_k < curr_d && zone_value >= config.overbought;
+
+    let time = candles[last_index].open_time / 1000;
+    let price = candles[last_index].close;
+    if bullish_cross {
+        return Some(UiSignal {
+            kind: "stoch_kd_bullish_cross_oversold".to_string(),
+            side: "LONG".to_string(),
+            time,
+            detected_time: None,
+            price,
+            price_line: None,
+            osc_line: Some(vec![
+                LinePoint {
+                    time: candles[prev_index].open_time / 1000,
+                    value: prev_k,
+                },
+                LinePoint {
+                    time,
+                    value: curr_k,
+                },
+            ]),
+        });
+    }
+    if bearish_cross {
+        return Some(UiSignal {
+            kind: "stoch_kd_bearish_cross_overbought".to_string(),
+            side: "SHORT".to_string(),
+            time,
+            detected_time: None,
+            price,
+            price_line: None,
+            osc_line: Some(vec![
+                LinePoint {
+                    time: candles[prev_index].open_time / 1000,
+                    value: prev_k,
+                },
+                LinePoint {
+                    time,
+                    value: curr_k,
+                },
+            ]),
+        });
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
